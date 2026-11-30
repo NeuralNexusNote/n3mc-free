@@ -321,6 +321,8 @@ text_to_embed = "query: " + keyword
 
 埋め込みモデルは `~/.n3mc/config.json` の `embed_model` フィールドで決まる（デフォルト `intfloat/multilingual-e5-base`。初回起動時にファイルへ書き込まれる）。**環境変数による上書きはない**: `config.json` には常に `embed_model` があるので、`$N3MC_EMBED_MODEL` のような変数を設けても効かない（設けないこと）。また §3 はモデルの変更を人間による `config.json` の編集だけに限っている。
 
+**ローカルのスナップショット**: `SentenceTransformer(name)` が失敗したら、`_load_model` は通信せずに同じモデルの完全なローカルスナップショットを探し（`huggingface_hub.snapshot_download(name, local_files_only=True)`）、そのパスから読み込む。完全なスナップショットがなければ、元のエラーを出す。キャッシュが完全なら、オフラインでも埋め込みを作れる。
+
 **読み込みの失敗**: モデルを読み込めない場合（オフラインでの初回起動、Hugging Face のキャッシュがない、`embed_model` の綴り間違い）、保存や検索のたびに読み込みを再試行しない。失敗したあと 60 秒間（`MODEL_RETRY_SECONDS`）は `get_model()` が再試行せずにすぐ例外を出す。これにより、保存はそれぞれダウンロードの試行を待たずにベクトルなしのレコードに切り替わり（後の `--repair` で再インデックスされる）、検索は `embed_query` の警告（§5）付きでキーワードのみになる。失敗した試行ごとに stderr へ 1 行出す（多くても 1 分に 1 回）。
 
 ユーザーが設定し得る例:
@@ -688,7 +690,7 @@ INSERT INTO memories_fts(rowid, content) VALUES (?, strip_fts_punctuation(fts_in
 # 各語を "..." で囲み（" は "" にする）、OR でつなぐ。
 _FTS_MAX_TERMS = 40  # 大量テキスト入力時の FTS5 フリーズを防止
 _FTS_CTRL_RE = re.compile(r'[\x00-\x1f\x7f]')
-_CJK_CHAR_RE = re.compile(r'[぀-ヿ㐀-鿿豈-﫿가-힯]')
+_CJK_CHAR_RE = re.compile(r'[々-〇぀-ヿ㐀-鿿豈-﫿가-힯]')
 _HIRAGANA_ONLY_RE = re.compile(r'^[぀-ゟー]+$')
 
 def _build_fts_query(query: str) -> str:
@@ -716,13 +718,15 @@ def _build_fts_query(query: str) -> str:
 - **OR にする理由**: 引用符で囲んだ語を AND（FTS5 の暗黙の演算子）でつながない。フックはユーザーのメッセージ全体をクエリにするので、AND では `what is the quick fox doing in my DB` のような文は、`quick` と `fox` を含む記録があっても 0 行を返し、空白のない日本語の文は 1 つの長い語になって、その文そのものを含む記録にしか一致しない。そのため自動検索ではスコアのキーワード部分（30 %）がほとんど常に 0 になる。OR なら、どれか 1 つの語を含む記録が一致し、FTS5 の `bm25()` が、より多く・より珍しい語を含む記録を上位にする。3 文字未満の語は trigram では決して一致しないので捨てる。
 - **CJK の語を 3 文字ずつに分ける理由**: 分けないと、句読点のない日本語の文が 1 つの語になり、その文そのものを含む記録にしか一致しない。N3MC-Pro の本物の DB（最近の質問 200 件）で、分けないとき FTS が何か 1 件でも当たる質問は 33% だった。3 文字ずつに分けて OR でつなぐと 97% になり、共通する 3 文字が多く・珍しい記録を `bm25()` が上にする。ひらがなだけの 3 文字（`してく`、`ください`）はほとんどの記録に出るので捨てる。空白で区切る言語（英語）の質問は、語の OR になる。
 
+**CJK 文字**: `_CJK_CHAR_RE` は `々` `〆` `〇`（U+3005〜U+3007）も含め、`佐々木`・`時々` が 1 つの連なりのままになる。決まりの版は `"3"` で、`"2"` の印がある DB は、下記のとおり `/repair` が作り直す。
+
 **CJK バイグラムの索引（`memories_fts_bi`）**: trigram の索引は 2 文字の語（`記憶`、`設定`、`PR`）を探せない。2 つ目のスタンドアロン FTS5 の表（`tokenize='unicode61'`）に `bigram_text(fts_index_text(content))` を入れる。`strip_fts_punctuation` のあと、CJK の続き（`_CJK_CHAR_RE` の文字の続き）は 2 文字ずつ重ねて分け、それ以外はそのまま（`N3MCの設定` → `N3MC の設 設定`）。
 
 - `insert_memory` が両方の表に書く。**消す道すべて**で、両方の表から消す（上の DELETE）。
 - 質問の側（`build_bigram_query`）は、質問のバイグラムの語を引用符で囲んで OR でつなぐ。ひらがなだけの語は、ほかの語が残るなら捨てる。CJK でない 1 文字の語は捨てる。
 - `hybrid_search` は、いつも両方の表（`search_fts` と `search_fts_bigram`）を探し、「keyword_relevance」に書いたとおりに合わせる。バイグラムの検索が失敗したら、trigram の結果だけで続ける。
-- 表ができる前に保存された記録は、`--repair` が一度だけ索引する（`meta` 表のキー `fts_bigram`、§3.5。埋め込みを作らないので `max_records` で制限しない）。
-- **索引の文の決まりが変わったら、`/repair` が一度だけ作り直す**: `fts_index_text` の決まりの版を定数 `FTS_TEXT_RULES = "2"` に持つ。`meta` のキー `fts_text_rules` がこれと違う（ないときも含む）とき、`/repair` は、すべての行を `rowid` の順に 200 行ずつ読み、`memories_fts` と `memories_fts_bi` のその rowid の行を消して、今の決まりの文で入れ直す（行がなかった表にも入れる）。進み方は FTS 句読点クリーニングと同じ（§3.5「マイグレーションのバッチ処理」。キーセット方式、位置は `meta` のキー `fts_text_cursor`、`max_records` に従う）。最後まで読んだら `fts_text_rules` を書き、`fts_text_cursor` を消す。新しい DB でも、最初の `/repair` が `fts_text_rules` を書く。作り直さないと、古い行は `[claude]` などの語を持ち続ける。
+- 表ができる前に保存された記録は、`--repair` が一度だけ索引する（`meta` 表のキー `fts_bigram`、§3.5。`max_records` の枠をほかの手順と分け合い、すべての行を索引したときにだけ印を書く）。
+- **索引の文の決まりが変わったら、`/repair` が一度だけ作り直す**: `fts_index_text` の決まりの版を定数 `FTS_TEXT_RULES = "3"` に持つ。`meta` のキー `fts_text_rules` がこれと違う（ないときも含む）とき、`/repair` は、すべての行を `rowid` の順に 200 行ずつ読み、`memories_fts` と `memories_fts_bi` のその rowid の行を消して、今の決まりの文で入れ直す（行がなかった表にも入れる）。進み方は FTS 句読点クリーニングと同じ（§3.5「マイグレーションのバッチ処理」。キーセット方式、位置は `meta` のキー `fts_text_cursor`、`max_records` に従う）。最後まで読んだら `fts_text_rules` を書き、`fts_text_cursor` を消す。新しい DB でも、最初の `/repair` が `fts_text_rules` を書く。作り直さないと、古い行は `[claude]` などの語を持ち続ける。
 - 理由（N3MC-Pro で測定、ラベル付きの質問 138 問）: バイグラムの索引を外すと MRR が 0.046 下がった（95% 区間 −0.089〜−0.007）。
 
 > **⚠️ 語の引用符囲みは必須**: 句読点除去のあとも `\ / # = @ * $ % + ^ ~ |` などの ASCII 記号や、単独の `AND` / `OR` / `NOT` / `NEAR` が残る。これをそのまま `MATCH` に渡すと FTS5 の文法エラー（`fts5: syntax error near "\"` 等）になり、`/search` が HTTP 500 を返して記憶の差し込みが「memory search unavailable」になる（実測で質問の約 12% で発生）。各語を FTS5 の文字列として `"..."` で囲めば、記号も演算子も文字どおりに照合される。（引用符で囲んだ語は `OR` でつなぐ。語の間に書く `OR` は引用符の外にあるので演算子になり、語の中にあるユーザーの `OR` は文字どおりのまま。）
@@ -958,7 +962,7 @@ db_path = base_dir + "\\data\\memory.db" # NG
 
 **埋め込みの間は書き込みのロックを持たない**：ベクトルの修復は、バッチ全体の埋め込みを先に、トランザクションの外で計算し（開いているものは先にコミットする）、そのあとでバッチの `memories_vec` / `memories_fts` / `memories_fts_bi` の行を入れてコミットする — `--reembed` と同じ順序。（最初の `INSERT … memories_vec` が書き込みのトランザクションを開き、バッチの残り — 最大 200 件 — を埋め込む間ずっと開いたままにすると、その間に届いた `/buffer` は busy timeout まで待って `database is locked` で失敗し、`_buffer_direct` への切り替えも同じく失敗して、質問が保存されない。）**書き込む前にもう一度確かめる**: 埋め込みのあと、`BEGIN IMMEDIATE` で書き込みのロックを取ってから、バッチの行ごとに、`memories` の行がまだあって同じ記録であること（`id` か `content` が同じ）、`memories_fts` / `memories_fts_bi` / `memories_vec` にその rowid の行がまだないことを確かめ、足りないものだけを書く。ほかの呼び出し（別のウィンドウのフック、手動の `--repair`）が埋め終えた行や、消された行は飛ばす。（この確かめがないと、2 つの呼び出しが同じ未修復の行を読んだとき、あとの方が `UNIQUE constraint failed on memories_vec primary key` で止まる。）
 
-**フックからの呼び出しごとの上限**: `/repair` は省略可能な本文 `{"max_records": int}` を受け付ける。`--hook-submit` は `{"max_records": 200}`（1 バッチ）を送る。これにより、大量の未処理分（例: 別のフォルダのサーバーがポートを使っていた間に `_buffer_direct` で保存された多数の記録）は、1 つの質問を何分も止めるのではなく、1 ターンに 1 バッチずつ片付けられる。`n3mc --repair` は上限を送らず、すべてを処理する。一回限りのマイグレーション（FTS 句読点クリーニング、ベクトル再インデックス）も同じ上限に従い、マーカーはマイグレーションが終わったときにだけ書く。**上限の数え方**: `max_records` は 1 回の呼び出しで 1 つの枠で、FTS 句読点クリーニング、FTS の文の作り直し（§3「CJK バイグラムの索引」）、ベクトルの修復がこの順に分け合う。どの手順も、変えたかどうかにかかわらず、**読んだ**行の数だけ枠を使い、枠を使い切ったあとの手順は動かない。古い行のバイグラムの索引づけは上限を受けない（§3）。
+**フックからの呼び出しごとの上限**: `/repair` は省略可能な本文 `{"max_records": int}` を受け付ける。`--hook-submit` は `{"max_records": 200}`（1 バッチ）を送る。これにより、大量の未処理分（例: 別のフォルダのサーバーがポートを使っていた間に `_buffer_direct` で保存された多数の記録）は、1 つの質問を何分も止めるのではなく、1 ターンに 1 バッチずつ片付けられる。`n3mc --repair` は上限を送らず、すべてを処理する。一回限りのマイグレーション（FTS 句読点クリーニング、ベクトル再インデックス）も同じ上限に従い、マーカーはマイグレーションが終わったときにだけ書く。**上限の数え方**: `max_records` は 1 回の呼び出しで 1 つの枠で、FTS 句読点クリーニング、FTS の文の作り直し（§3「CJK バイグラムの索引」）、ベクトルの修復がこの順に分け合う。どの手順も、変えたかどうかにかかわらず、**読んだ**行の数だけ枠を使い、枠を使い切ったあとの手順は動かない。古い行の `memories_fts_bi` への索引づけも同じ枠から行を取る（§3）。ベクトルの修復は、`memories_fts_bi` だけに行がない記録も選び（`find_unindexed_memories` は `memories_vec`・`memories_fts`・`memories_fts_bi` を調べる）、欠けたバイグラムの行を入れ直す。
 
 **書き込みに失敗したら修復を止めて伝える**: バッチの書き込みが失敗したら（例: 次元が `memories_vec` と違うベクトル）、そのバッチを巻き戻して止め、`/repair` は `detail` が `repair stopped after <n> record(s): <error>` の HTTP 500 で答える。コミット済みのバッチはそのまま残す。`--repair` はその `detail` を出して終了コード 1 で終わる。`--hook-submit` は、ほかの `/repair` の失敗と同じく stderr に 1 行出し、検索と保存に進む。`{"status": "ok", "count": 0}` と答えると、書けなかった修復が「残りがない」修復と見分けられない。
 
@@ -1030,7 +1034,7 @@ python -m n3memorycore.n3memory --recall-thread <turn_id> [--before N] [--after 
 - `--before` / `--after` のデフォルトは各 2。
 - 既存 `idx_memories_turn_id` インデックスを使用。新規インデックス不要。
 - 出力は `--list` と同じタブ区切り（`--format jsonl` も対応）で、最後に `Total: N records` を出す。
-- **どの行を出すか**: 対象のターンの、最小の `rowid` と最大の `rowid` を取る。前の N ターンは、`MAX(rowid)` が対象の最小の rowid より小さい `turn_id`（NULL でなく、対象でもないもの）のうち、`MAX(rowid)` が大きいものから N 個である。後の N ターンは、`MIN(rowid)` が対象の最大の rowid より大きい `turn_id` のうち、`MIN(rowid)` が小さいものから N 個である。`turn_id` が NULL の行は、ターンとして数えない。選んだターンのすべての行を、`rowid` の順に出す。DB のファイルがないときは、stderr に `No DB found at <path>` を出し、終了ステータス 1 で終わる。
+- **どの行を出すか**: 対象のターンの、最小の `rowid` と最大の `rowid`、および `session_id` を取る。数えるのは同じセッションのターンだけで、間に保存された別セッションのターンは返さない。対象の記録に `session_id` がない（古い DB）ときは、対象のターンだけを返す。前の N ターンは、`MAX(rowid)` が対象の最小の rowid より小さい `turn_id`（NULL でなく、対象でもないもの）のうち、`MAX(rowid)` が大きいものから N 個である。後の N ターンは、`MIN(rowid)` が対象の最大の rowid より大きい `turn_id` のうち、`MIN(rowid)` が小さいものから N 個である。`turn_id` が NULL の行は、ターンとして数えない。選んだターンのすべての行を、`rowid` の順に出す。行は 1 回に `turn_id` 8 個までまとめて読み、SQLite のバインド変数の上限を超えないようにする。DB のファイルがないときは、stderr に `No DB found at <path>` を出し、終了ステータス 1 で終わる。
 - **`--format jsonl` のキー**: `--list` は、記録ごとに 1 つのオブジェクトを出し、キーは `id, timestamp, agent_name, content` である。`--recall-thread` は `id, timestamp, agent_name, turn_id, content` である（`ensure_ascii=False`）。`--format jsonl` では、どちらも `Total:` の行を出さないので、標準出力のどの行も 1 つの JSON オブジェクトである。
 - **運用**: Claude は `--search` のスニペットで文脈不足と判断した場合、ヒットの `turn_id` を `--recall-thread` に渡して周辺会話を取得すること。ユーザーがこのコマンドを直接叩く必要はない。
 
@@ -1486,6 +1490,11 @@ stdin から UserPromptSubmit の JSON を読み取る。Claude Code は `sessio
 - **画像だけの質問**: `_extract_text()` が何も返さない（質問が画像だけ）ときも、**新しい** `turn_id` を作って `turn_id_<session>.txt` に書く。飛ばすのは `[user]` の保存だけ。そうしないと、画像への返答が 1 つ前の質問の `turn_id` で保存され（Stop フックはファイルを消さない）、関係のない往復の一部として出てしまう。
 - **JSON として読める入力**: `_extract_text()` が文字列の `prompt` をマルチモーダルの配列として扱うのは、**空でない JSON 配列として読め、すべての要素が文字列の `type` キーを持つオブジェクトであるときだけ**（`[{"type":"text",…},{"type":"image",…}]`）。それ以外はユーザーが入力した文章なので、そのまま返す。JSON として読める文章（`[1, 2, 3]`、`["apple", "banana"]`、`[]`、`[{"id": 1}]`）も同じ。JSON 配列として読める文字列をすべてマルチモーダルの配列として扱うと、そのような配列だけの質問は空になり、検索もされず、DB にも保存されない（`audit.log` にだけ残る）。マルチモーダルの配列の文は `_strip_images(payload)` が取り出す。`type` が `"text"` の部分の `text`（と、ただの文字列の部分）を `\n` でつなぎ、画像とほかの部分は捨て、文が残らなければ `""` を返す。文字列はそのまま返す。`--save-claude-turn` も、`last_assistant_message` が配列のときにこれを使う。
 
+- **保存拒否と資格情報**: 監査の行・検索・DB より前に、`n3memorycore/exclusion.py`（標準ライブラリと `paths` だけを使う）が、次の場合にそのターンを除く。(a) 発言が日本語・英語の明示的な保存拒否（`この会話の保存はやめてください`、`覚えないでください`、直線・曲線どちらのアポストロフィの `Please don’t save this reply`、`off the record`。Unicode の改行で区切られた指示も含む）。(b) 発言、またはイベントの文字列（入れ子のオブジェクトのキーと値の組も）に資格情報がある。秘密鍵の見出し、サービスのトークン（`sk-…`、`ghp_…`、`github_pat_…`、`AKIA…`、`AIza…`）、Bearer トークン、`api_key`・`access_token`・`secret`・`password`・`パスワード` などに秘密らしい値を代入する形（引用符付きの JSON のキー、バッククォートで囲んだ値を含む）。実装についての依頼（`この関数は結果を保存しないで返すように直して`）、環境変数の参照、`xxxxxx` のようなダミー値、`API key: 環境変数から読みます` は資格情報にしない。`ok` などの短文は記録する。
+  - 拒否・資格情報の発言: `--hook-submit` は監査の行を書かず（`n3mc-hook` のエントリポイントが Step 0 より前に同じ規則で調べる）、検索も保存もせず、新しい `turn_id` を作り、空のファイル `.memory/skip_<sha256(session_id + NUL + turn_id)>` を作る。通知 `This turn was excluded from memory (a save refusal or a credential was detected).` をつけたプレースホルダーを出し、本文は出さない。
+  - そのターンの応答: `--save-claude-turn`（と Stop のエントリポイント。監査の行より前）が `(session_id, 今の turn_id)` の `skip_` ファイルを見つけて応答を除く。資格情報を含む応答も除く。すでに保存した発言は残る。
+  - 前回応答の補完（次の `--hook-submit` が `last_assistant_message` または transcript から行うもの）も、同じ 2 つの規則で除き、出力に通知を加える。
+  - 30 日より古い `skip_` ファイルは、`--stop` の後始末が消す。
 - **システムの入力は飛ばす**: ユーザー発言が `_SYSTEM_PROMPT_PREFIXES`（`<task-notification>`、`<agent-message from=`、`<system-reminder>`）で始まる場合（バックグラウンド処理の完了通知、サブエージェントの報告、アプリのお知らせなど、ユーザーが打ったものではない入力）は、repair・保存・検索をせず、**新しい `turn_id` も振らない**（その通知への Claude の返答は、今の往復の `turn_id` に入る）。`audit.log` に `{"hook": "UserPromptSubmit", "stage": "skipped", "reason": "system_prompt"}` の行を書き、空の結果（`_No relevant memories found._`）を stdout に出して終わる。ほかのシステムの入力が見つかったら `_SYSTEM_PROMPT_PREFIXES` に足す。**先頭の `<system-reminder>` の塊のあとに利用者の文があるとき**：アプリは、利用者の発言の前に `<system-reminder>…</system-reminder>` の塊を付けて送ることがある（例: デスクトップアプリのサイドチャットの最初の発言）。発言が `<system-reminder>` で始まるときは、先に、先頭に続けて並ぶ `<system-reminder>…</system-reminder>` の塊をすべて取り除き、残りの前後の空白を落とす。残りが空でなく、`_SYSTEM_PROMPT_PREFIXES` のどれかで始まりもしなければ、それは利用者が打った文である。その残りの文をユーザー発言として、いつもどおり repair・保存・検索をし、新しい `turn_id` を振る（保存も検索も、塊を取り除いた文で行う）。残りが空のとき、残りがまたシステムの入力で始まるとき、閉じタグ `</system-reminder>` がないときは、今までどおり飛ばす。
 - ポートが別のフォルダのサーバーのときは §3「ポートが別のフォルダのサーバーのとき」に従う（保存は直接、検索はしない）。
 
@@ -1556,7 +1565,7 @@ N3MC は「完全保存」を謳う製品である。フックの書き込み経
    - **文の終わり**: 文は、`.` `!` `?` のあとに空白が続くところ、**または** `。` `！` `？` のところ（空白は不要）で終わる。ASCII の記号だけだと、空行のない日本語の文章は 400 字のハード窓まで落ち、文の途中で切られてしまう。
    - **長さの上限**: どのチャンクも、重なりと区切りを含めて `max_chars` 字を超えない。前のチャンクの末尾 40 字、区切り、次の部分を足すと `max_chars` を超えるときは、末尾を収まる長さまで縮める（部分だけでチャンクが埋まるときは末尾を付けず、区切りも付けない）。`max_chars` より長い部分はハード窓に回し、その窓も `max_chars` 字以下にする。理由: 末尾を確かめずに足すと、`chunk_text('x' * 10 + '\n\n' + 'y' * 400)` が 412 字のチャンクを返す。1 字がおよそ 1 トークンになる日本語では、チャンクが埋め込みモデルの入力上限（512 トークン）に近づき、超えた部分は埋め込まれない。
    - **「一字一句」の範囲**: メッセージのすべての文字が、順番どおりにどれかのチャンクに入る。チャンクの境目はバイト単位で正確ではない: 段落は前後の空白を除いて 1 つの空行（`\n\n`）でつなぎ直し、文は 1 つの空白でつなぎ、隣り合うチャンクは最大 40 字の重なりを共有する。そのため、チャンクをつなげても段落や文の間の元の空白は再現されない。生の入力は `audit.log` に残る。
-3. **長さフィルタなし、スキップパターンフィルタなし**（「ok / yes / thanks」等の無言ドロップもしない）。**複数行コードブロックは文書設計に従い `[code omitted]` に置換される**（チャンク分割の前にメッセージ**全体**に 1 回かける — §5.4）——N3MemoryCore は会話テキストを記録する製品であり、ソースコードは記録対象外。これが唯一の文書化された例外で、会話記録のみが対象。インラインコード（`...`）はそのまま保持。
+3. **長さフィルタなし、スキップパターンフィルタなし**（除くのは §4.5「保存拒否と資格情報」のターンだけ）（「ok / yes / thanks」等の無言ドロップもしない）。**複数行コードブロックは文書設計に従い `[code omitted]` に置換される**（チャンク分割の前にメッセージ**全体**に 1 回かける — §5.4）——N3MemoryCore は会話テキストを記録する製品であり、ソースコードは記録対象外。これが唯一の文書化された例外で、会話記録のみが対象。インラインコード（`...`）はそのまま保持。
 4. `~/.n3mc/.memory/audit.log` に追記専用 JSONL の監査ログを書き込む。これは他のどの処理よりも先に実行されるため、失敗しようがない最後の砦。すべてのフック呼び出し（UserPromptSubmit + Stop）は 1 件の JSON レコード `{"ts", "hook", "raw", "payload"}` を残す。
 5. 埋め込みサーバーへの HTTP POST が失敗した場合、書き込みは `_buffer_direct`（埋め込みなしで SQLite に直接 INSERT、次回 `--repair` で再インデックス）にフォールバックする。無言のドロップは禁止。すべての失敗経路はフォールバックで成功するか、または stderr へ出力する。
 6. 画像のみのプロンプトでも、repair・Claude 回答保存・search・監査ログ記録はすべて実行され、新しい `turn_id` も作られる。Step 4（ユーザー保存）のみ、保存すべき本文がないためスキップする。
@@ -1648,12 +1657,12 @@ N3MC は「完全保存」を謳う製品である。フックの書き込み経
 
    _If several versions of the same content appear, the one with the newest `saved` time is the current one._
 
-   ## [1] score=0.8123 saved=2026-11-13 10:34 (UTC+0900) claude-code
+   ## [1] score=0.8123 saved=2026-11-13 10:34 (UTC+0900) claude-code turn=<turn_id>
    <content>
 
    ## Possibly related (weak matches — may be unrelated)
 
-   ## [2] score=0.4120 saved=2025-08-02 21:15 (UTC+0900) claude-code
+   ## [2] score=0.4120 saved=2025-08-02 21:15 (UTC+0900) claude-code turn=<turn_id>
    <content>
 
    ## Previous matching Q-A exchanges (supplementary context)
@@ -1666,7 +1675,7 @@ N3MC は「完全保存」を謳う製品である。フックの書き込み経
    - `saved=` は DB の UTC の値を**ローカル時刻**に直し、`(UTC±hhmm)` を付ける（`_fmt_saved`）。往復の `saved=` はその往復の最初の行の時刻。`--show-turn` の `saved=` も `_fmt_saved` で作る。
    - Top matches の先頭に「同じ内容の版が複数あれば saved が新しいほうが今の版」という一文を入れる。設定を作り直すと古い版と新しい版の両方が出るため、どちらが今の版か Claude が見分けられるようにする。
    - 省略の行は `pairs_omitted` にある往復の最後に出す。
-   - **弱い候補**: `weak: true` の行は、Top matches の後、Q-A の往復の前に、`## Possibly related (weak matches — may be unrelated)` の見出しの下に、同じ `## [n] score=… saved=… <agent_name>` の形で出す。番号は Top matches から続ける（ブロックの中で `[n]` は重ならない）。見出しは弱い候補が 1 件以上あるときだけ出す。
+   - **弱い候補**: `weak: true` の行は、Top matches の後、Q-A の往復の前に、`## Possibly related (weak matches — may be unrelated)` の見出しの下に、同じ `## [n] score=… saved=… <agent_name> turn=<turn_id>` の形で出す。`turn=<turn_id>` は、記録に `turn_id` がある強い一致・弱い一致のすべての見出しに付ける（`turn_id` のない旧 DB の記録には付けない）。補足の往復が省かれても、ヒットから `--show-turn` や `--recall-thread` で開ける。番号は Top matches から続ける（ブロックの中で `[n]` は重ならない）。見出しは弱い候補が 1 件以上あるときだけ出す。
    - **Top matches が 0 件で弱い候補があるとき**: Top matches のブロック（`## Top matches` の見出しと版の一文）の代わりに `_No relevant memories found._` を出し、その後に弱い候補の見出しと行を `[1]` から出す。どちらも 0 件のときは、`_No relevant memories found._` だけ。
 6. **スキーマ**: `memories.turn_id TEXT` 列 + `idx_memories_turn_id` インデックス。`insert_memory(..., turn_id=None)` はキーワード専用引数。取得には `get_memories_by_turn_id(conn, turn_id)` を使用します。
 
@@ -1948,6 +1957,12 @@ python -m pytest tests/ -v
 |---|---|
 | `TestMetaTable` | `init_db` が `meta` を作る。`/repair` が `fts_punct_cleaned` / `fts_bigram` / `embed_model` / `embed_dim` を書く。v1.7.0 の印のファイルの隣に戻した古いデータベース（`meta` のキーなし）でバイグラム索引が埋まる。`embed_model` を `vec_model.txt` から取るのはベクトルがあるときだけ。食い違いで `embed_model_mismatch` が出て、一致で消える |
 | `TestReembed` | `memories_vec` を `float[384]` で作り直し、`meta` の 3 行を消したあと、384 次元の代わりのモデルで `--reembed` が成功し、ベクトルの件数が記録の件数と一致し、`embed_dim` が 384 になる。次元が本当に違うモデルでは何も変えず exit 1。`--reembed` がすべてのベクトルを設定のモデルのものに替え、`embed_model` を書き、知らせを消す。`reembed_cursor` から再開する |
+| `TestRecallThreadSession` | セッション A・B のターンを交互に保存（`a1, b1, a2, b2, a3`）し、`--recall-thread a2 --before 1 --after 1` が `a1, a2, a3` だけを `rowid` の順に返す。`session_id` のない起点は起点だけを返す。`--before 0 --after 0` は起点だけ。SQLite の変数上限を 8 に下げても 12 ターンのセッションを全部返す。TSV・JSONL の列は変わらない |
+| `TestExclusion` | 合成データのみ。日本語・英語の保存拒否（曲線型アポストロフィ、Unicode の改行）と資格情報（引用符付き JSON キー、バッククォートの値、入れ子のイベントの値、応答だけにある秘密）で、発言・同じターンの応答・前回応答の補完（`transcript_path` からのものも）が、監査・検索・DB の前に除かれる。通知に本文を含めない。環境変数の参照、`xxxxxx`、`API key: …読みます`、保存処理の実装依頼、`ok` などの短文は保存する |
+| `TestIterationMarkCjk` | 決まりの版 `"2"` の印がある DB を `/repair` が作り直し、バイグラムの索引で `佐々木`・`時々` が見つかる。2 回目は何も変えず、本文と ID も変わらない |
+| `TestBigramRepair` | `memories_fts_bi` だけに行がない記録を修復する。古い行のバイグラムの索引づけは `max_records` に従い、何度か呼ぶと終わる |
+| `TestModelSnapshot` | 名前での読み込みが失敗し、完全なローカルスナップショットがあるとき、`_load_model` がそのパスから読み込む。なければ元のエラーを出す |
+| `TestHitTurnId` | 強い一致・弱い一致の見出しに `turn=<turn_id>` が出る。`turn_id` のない記録には出ない |
 | `TestFtsTextRules` | `fts_text_rules` のない DB で、接頭辞付きの文が入った古い FTS の行を `/repair` が `fts_index_text` の文で作り直し、`fts_text_rules` を書く（2 回目は何も変えない）。`max_records` 付きの呼び出しでは `fts_text_cursor` から続ける |
 
 ### Layer 5: `test_chunk_and_hook_paths.py`（モデル不要）

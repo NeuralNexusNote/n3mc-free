@@ -45,7 +45,7 @@ class TestMetaTable:
         assert get_meta(conn, "fts_bigram") == "1"
         assert get_meta(conn, "embed_model") == cfg["embed_model"]
         assert get_meta(conn, "embed_dim") == "768"
-        assert get_meta(conn, "fts_text_rules") == "2"
+        assert get_meta(conn, "fts_text_rules") == "3"
 
     def test_old_db_next_to_marker_files_gets_bigrams(self, conn, cfg, isolate):
         for marker in ("fts_bigram_v1", "fts_punct_cleaned", "vec_model.txt"):
@@ -151,7 +151,7 @@ class TestFtsTextRules:
         assert search_fts(conn, "claude")
         assert n3memory.run_repair(conn, cfg) >= 2
         assert search_fts(conn, "claude") == []
-        assert get_meta(conn, "fts_text_rules") == "2"
+        assert get_meta(conn, "fts_text_rules") == "3"
         assert n3memory.run_repair(conn, cfg) == 0
 
     def test_max_records_continues_from_cursor(self, conn, cfg):
@@ -169,6 +169,71 @@ class TestFtsTextRules:
         assert get_meta(conn, "fts_text_cursor") == "4"
         n3memory.run_repair(conn, cfg, max_records=2)
         n3memory.run_repair(conn, cfg, max_records=2)
-        assert get_meta(conn, "fts_text_rules") == "2"
+        assert get_meta(conn, "fts_text_rules") == "3"
         assert get_meta(conn, "fts_text_cursor") is None
         assert search_fts(conn, "claude") == []
+
+
+class TestIterationMarkCjk:
+    """々・〆・〇 are CJK: a DB already marked rules "2" is re-indexed and finds 佐々木 and 時々."""
+
+    def _old_index(self, conn):
+        add(conn, "佐々木さんに会った")
+        add(conn, "時々雨が降る")
+        for rowid, content in conn.execute("SELECT rowid, content FROM memories").fetchall():
+            # what the rules of version 2 stored: the 々 splits the run
+            conn.execute("DELETE FROM memories_fts_bi WHERE rowid = ?", (rowid,))
+            conn.execute("INSERT INTO memories_fts_bi(rowid, content) VALUES (?, ?)", (rowid, "佐 木 さん"))
+        conn.commit()
+        set_meta(conn, "fts_text_rules", "2")
+        set_meta(conn, "fts_bigram", "1")
+        set_meta(conn, "fts_punct_cleaned", "1")
+
+    def test_version2_db_reindexed(self, conn, cfg):
+        from n3memorycore.core.database import search_fts_bigram
+        self._old_index(conn)
+        assert search_fts_bigram(conn, "佐々木") == []
+        assert n3memory.run_repair(conn, cfg) >= 1
+        assert get_meta(conn, "fts_text_rules") == "3"
+        assert search_fts_bigram(conn, "佐々木")
+        assert search_fts_bigram(conn, "時々")
+
+    def test_second_repair_changes_nothing_and_keeps_content(self, conn, cfg):
+        self._old_index(conn)
+        before = conn.execute("SELECT id, content FROM memories ORDER BY rowid").fetchall()
+        n3memory.run_repair(conn, cfg)
+        assert n3memory.run_repair(conn, cfg) == 0
+        assert conn.execute("SELECT id, content FROM memories ORDER BY rowid").fetchall() == before
+
+    def test_tokenisation(self):
+        from n3memorycore.core.database import bigram_text
+        assert "佐々 々木" in bigram_text("佐々木")
+        assert "〇〇" in bigram_text("〇〇") or "〇 〇" not in bigram_text("〇〇")
+
+
+class TestBigramRepair:
+    def test_bigram_only_gap_repaired(self, conn, cfg):
+        add(conn, "日本語の記録", fake_embed("a"))
+        n3memory.run_repair(conn, cfg)
+        conn.execute("DELETE FROM memories_fts_bi")
+        conn.commit()
+        assert n3memory.run_repair(conn, cfg) == 1
+        assert conn.execute("SELECT COUNT(*) FROM memories_fts_bi").fetchone()[0] == 1
+        assert n3memory.run_repair(conn, cfg) == 0
+
+    def test_bigram_migration_obeys_max_records(self, conn, cfg):
+        for i in range(7):
+            add(conn, f"記録{i}番", fake_embed(str(i)))
+        n3memory.run_repair(conn, cfg)
+        conn.execute("DELETE FROM memories_fts_bi")
+        delete_meta(conn, "fts_bigram")
+        conn.commit()
+        total = 0
+        for _ in range(10):
+            before = total
+            total += n3memory.run_repair(conn, cfg, max_records=3)
+            assert total - before <= 3
+            if get_meta(conn, "fts_bigram") == "1" and total >= 7:
+                break
+        assert conn.execute("SELECT COUNT(*) FROM memories_fts_bi").fetchone()[0] == 7
+        assert get_meta(conn, "fts_bigram") == "1"

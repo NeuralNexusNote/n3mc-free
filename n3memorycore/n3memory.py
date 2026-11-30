@@ -48,6 +48,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 import n3memorycore
+from . import exclusion
 from .paths import (HOME_DIR, MEMORY_DIR, DB_PATH, PID_FILE, AUDIT_LOG, CONFIG_FILE, NOTICES_FILE,
                     claude_paths, SERVER_LOG, SERVER_START_FAILED, TURN_ID_FILE, python_cmd)
 from .core.database import (
@@ -1217,20 +1218,22 @@ def run_repair(conn, cfg, max_records=None, errors=None) -> int:
             if budget is not None:
                 budget -= len(rows)
 
-    # 2. bigram index for rows saved before the table existed (not limited by max_records)
+    # 2. bigram index for rows saved before the table existed (shares max_records with the other steps)
     if get_meta(conn, "fts_bigram") is None:
-        while True:
+        while take() > 0:
             rows = conn.execute("SELECT rowid, content FROM memories WHERE rowid NOT IN "
                                 "(SELECT rowid FROM memories_fts_bi) ORDER BY rowid LIMIT ?",
-                                (REPAIR_BATCH,)).fetchall()
+                                (take(),)).fetchall()
             if not rows:
+                set_meta(conn, "fts_bigram", "1")
                 break
             for rowid, content in rows:
                 conn.execute("INSERT INTO memories_fts_bi(rowid, content) VALUES (?, ?)",
                              (rowid, bigram_text(fts_index_text(content))))
                 count += 1
             conn.commit()
-        set_meta(conn, "fts_bigram", "1")
+            if budget is not None:
+                budget -= len(rows)
 
     # 3. rebuild the FTS text when the rules changed
     if get_meta(conn, "fts_text_rules") != FTS_TEXT_RULES:
@@ -1788,13 +1791,7 @@ def _user_prompt_text(text):
 
 
 def _turn_id_file(session_id):
-    if session_id:
-        sid = str(session_id)
-        safe = re.sub(r"[^a-zA-Z0-9_-]", "_", sid)[:64]
-        if safe != sid:  # changed or cut: two ids could share the name, so add a hash of the whole id
-            safe += "-" + hashlib.sha256(sid.encode("utf-8", "surrogatepass")).hexdigest()[:16]
-        return _mem(f"turn_id_{safe}.txt")
-    return TURN_ID_FILE
+    return exclusion.turn_id_file(session_id)
 
 
 def _read_turn_id(session_id):
@@ -1952,6 +1949,16 @@ def cmd_hook_submit() -> int:
         sys.stdout.write(render_placeholder(NO_RESULTS))
         return 0
     prev_turn = _read_turn_id(session_id)
+    # a save refusal or a credential in the prompt: the whole turn is dropped before the audit,
+    # the search and the DB (the reply of the same turn is dropped by the marker)
+    prompt_out = exclusion.prompt_excluded(text)
+    if prompt_out:
+        new_turn = str(uuid.uuid4())
+        _write_turn_id(session_id, new_turn)
+        exclusion.mark(session_id, new_turn)
+        _err("N3MC: turn excluded from memory.")
+        sys.stdout.write(render_placeholder(NO_RESULTS, [exclusion.EXCLUDED_NOTICE]))
+        return 0
     cfg = _load_config()
     server_ok = _ensure_server_or_none(cfg)
     if server_ok and _FOREIGN_SERVER_ROOT is None:
@@ -1971,8 +1978,13 @@ def cmd_hook_submit() -> int:
             _audit({"ts": _now_ts(), "hook": "UserPromptSubmit", "stage": "transcript_unreadable",
                     "reason": reason})
         prev = sanitize_surrogates(prev) if prev else prev
+    prev_notices = []
     if prev and prev.strip():
-        _save_chunks(prev, "claude", cfg, server_ok, session_id, prev_turn or str(uuid.uuid4()))
+        if exclusion.is_marked(session_id, prev_turn) or exclusion.has_secrets(prev):
+            prev_notices.append(exclusion.EXCLUDED_NOTICE)
+            _err("N3MC: the previous reply was excluded from memory.")
+        else:
+            _save_chunks(prev, "claude", cfg, server_ok, session_id, prev_turn or str(uuid.uuid4()))
     # Step 3: search (an exception here must not stop step 4)
     query = text[: int(cfg["search_query_max_chars"])]
     try:
@@ -1980,6 +1992,8 @@ def cmd_hook_submit() -> int:
             out = _search_output(query, cfg, server_ok, session_id=session_id)
         else:
             out = render_placeholder(NO_RESULTS, _take_notices())
+        if prev_notices:
+            out = out.rstrip("\n") + "\n\n" + "".join(f"> ⚠️ N3MC notice: {m}\n" for m in prev_notices)
     except Exception as e:  # noqa: BLE001
         out = render_placeholder(f"_(memory search unavailable: {type(e).__name__})_")
     try:
@@ -2002,6 +2016,10 @@ def cmd_save_claude_turn() -> int:
     msg = payload.get("last_assistant_message")
     text = sanitize_surrogates(_strip_images(msg)) if msg is not None else ""
     if not text or not text.strip():
+        return 0
+    if exclusion.is_marked(session_id, turn_id) or exclusion.payload_has_secrets(payload):
+        _err("N3MC: turn excluded from memory.")
+        sys.stdout.write(json.dumps({"systemMessage": exclusion.EXCLUDED_NOTICE}, ensure_ascii=False) + "\n")
         return 0
     turn_id = turn_id or str(uuid.uuid4())
     cfg = _load_config()
@@ -2170,7 +2188,7 @@ def _housekeeping():
     except OSError:
         names = []
     for name in names:
-        if name.startswith("turn_id_") and name.endswith(".txt"):
+        if (name.startswith("turn_id_") and name.endswith(".txt")) or name.startswith("skip_"):
             p = os.path.join(MEMORY_DIR, name)
             try:
                 if now - os.path.getmtime(p) > TURN_FILE_MAX_AGE:
@@ -2447,16 +2465,32 @@ def cmd_recall_thread(turn_id, before=2, after=2, fmt="tsv") -> int:
         rows = []
         if lo_hi and lo_hi[0] is not None:
             lo, hi = lo_hi
-            prev = [r[0] for r in conn.execute(
-                "SELECT turn_id FROM memories WHERE turn_id IS NOT NULL AND turn_id != ? GROUP BY turn_id "
-                "HAVING MAX(rowid) < ? ORDER BY MAX(rowid) DESC LIMIT ?", (turn_id, lo, max(0, before))).fetchall()]
-            nxt = [r[0] for r in conn.execute(
-                "SELECT turn_id FROM memories WHERE turn_id IS NOT NULL AND turn_id != ? GROUP BY turn_id "
-                "HAVING MIN(rowid) > ? ORDER BY MIN(rowid) ASC LIMIT ?", (turn_id, hi, max(0, after))).fetchall()]
+            # the surrounding turns come from the origin's own session only; an origin without a
+            # session id (an old DB) returns just itself
+            sess = conn.execute("SELECT session_id FROM memories WHERE turn_id = ? AND session_id IS NOT NULL "
+                                "AND session_id != '' LIMIT 1", (turn_id,)).fetchone()
+            prev, nxt = [], []
+            if sess:
+                sid = sess[0]
+                prev = [r[0] for r in conn.execute(
+                    "SELECT turn_id FROM memories WHERE session_id = ? AND turn_id IS NOT NULL AND turn_id != ? "
+                    "GROUP BY turn_id HAVING MAX(rowid) < ? ORDER BY MAX(rowid) DESC LIMIT ?",
+                    (sid, turn_id, lo, max(0, before))).fetchall()]
+                nxt = [r[0] for r in conn.execute(
+                    "SELECT turn_id FROM memories WHERE session_id = ? AND turn_id IS NOT NULL AND turn_id != ? "
+                    "GROUP BY turn_id HAVING MIN(rowid) > ? ORDER BY MIN(rowid) ASC LIMIT ?",
+                    (sid, turn_id, hi, max(0, after))).fetchall()]
             turns = prev + [turn_id] + nxt
-            marks = ",".join("?" * len(turns))
-            rows = conn.execute(f"SELECT id, timestamp, agent_name, turn_id, content FROM memories "
-                                f"WHERE turn_id IN ({marks}) ORDER BY rowid", turns).fetchall()
+            # batches keep each query under SQLite's bound-variable limit
+            found = []
+            for i in range(0, len(turns), 8):
+                batch = turns[i:i + 8]
+                marks = ",".join("?" * len(batch))
+                found.extend(conn.execute(
+                    f"SELECT rowid, id, timestamp, agent_name, turn_id, content FROM memories "
+                    f"WHERE turn_id IN ({marks})", batch).fetchall())
+            found.sort(key=lambda x: x[0])
+            rows = [r[1:] for r in found]
     finally:
         conn.close()
     for r in rows:

@@ -56,7 +56,17 @@ def set_embed_model(name):
 
 def _load_model(name):
     from sentence_transformers import SentenceTransformer
-    return SentenceTransformer(name)
+    try:
+        return SentenceTransformer(name)
+    except Exception as load_error:  # noqa: BLE001
+        # Hub metadata requests can fail even when the complete model is cached: look for the same
+        # model's local snapshot without any network access and load from that path.
+        try:
+            from huggingface_hub import snapshot_download
+            cached_path = snapshot_download(name, local_files_only=True)
+        except Exception:  # noqa: BLE001
+            raise load_error from None
+        return SentenceTransformer(cached_path)
 
 
 def get_model(name=None):
@@ -793,6 +803,12 @@ def _notice_lines(notices):
     return "".join(f"> ⚠️ N3MC notice: {m}\n\n" for m in (notices or []))
 
 
+def _turn_mark(r):
+    """` turn=<turn_id>` for a record that has one, so a hit can be opened with --show-turn / --recall-thread."""
+    t = r.get("turn_id")
+    return f" turn={t}" if t else ""
+
+
 def render_memory_context(query, data, notices=None) -> str:
     results = (data or {}).get("results") or []
     pairs = (data or {}).get("pairs") or {}
@@ -807,7 +823,7 @@ def render_memory_context(query, data, notices=None) -> str:
         for r in strong:
             n += 1
             out.append(f"## [{n}] score={r['score']:.4f} saved={_fmt_saved(r['timestamp'])} "
-                       f"{r.get('agent_name') or '-'}\n{r['content']}\n\n")
+                       f"{r.get('agent_name') or '-'}{_turn_mark(r)}\n{r['content']}\n\n")
     else:
         out.append(NO_RESULTS + "\n\n")
     if weak:
@@ -815,7 +831,7 @@ def render_memory_context(query, data, notices=None) -> str:
         for r in weak:
             n += 1
             out.append(f"## [{n}] score={r['score']:.4f} saved={_fmt_saved(r['timestamp'])} "
-                       f"{r.get('agent_name') or '-'}\n{r['content']}\n\n")
+                       f"{r.get('agent_name') or '-'}{_turn_mark(r)}\n{r['content']}\n\n")
     turn_ids = list(pairs)
     for t in omitted:
         if t not in turn_ids:
