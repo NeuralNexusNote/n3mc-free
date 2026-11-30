@@ -135,3 +135,22 @@ class TestBiasScoring:
         score, fscore = combined_score(0.9, 0.5, 0.5, 0.6)
         assert fscore == pytest.approx(0.9 * 0.7 + 0.5 * 0.3)
         assert score == pytest.approx(fscore * 0.5 * 0.6)
+
+
+class TestHitTurnId:
+    def _render(self, **extra):
+        from n3memorycore.core.processor import render_memory_context
+        rows = [{"score": 0.9, "timestamp": "2026-11-30T00:00:00+00:00", "agent_name": "a", "content": "c1",
+                 "turn_id": "T-strong", **extra},
+                {"score": 0.5, "timestamp": "2026-11-30T00:00:00+00:00", "agent_name": "a", "content": "c2",
+                 "turn_id": "T-weak", "weak": True},
+                {"score": 0.5, "timestamp": "2026-11-30T00:00:00+00:00", "agent_name": "a", "content": "old",
+                 "turn_id": None, "weak": True}]
+        return render_memory_context("q", {"results": rows, "pairs": {}, "pairs_omitted": {}})
+
+    def test_turn_id_in_strong_and_weak_headings_not_for_old_rows(self):
+        out = self._render()
+        assert "a turn=T-strong\n" in out
+        assert "a turn=T-weak\n" in out
+        heading_old = [l for l in out.splitlines() if l.startswith("## [3]")][0]
+        assert "turn=" not in heading_old

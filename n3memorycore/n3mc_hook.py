@@ -30,10 +30,25 @@ import os
 import subprocess
 from datetime import datetime, timezone
 
+from . import exclusion
 from .paths import AUDIT_LOG, python_cmd
 
 HOOK_NAME = "UserPromptSubmit"
 RAW_MAX = 4096
+
+
+def _excluded(raw):
+    """A prompt with a save refusal or a credential: no audit line (the raw text is not recorded)."""
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        return False
+    if not isinstance(payload, dict):
+        return False
+    prompt = payload.get("prompt", payload.get("message"))
+    if isinstance(prompt, str) and exclusion.prompt_excluded(prompt):
+        return True
+    return exclusion.payload_has_secrets(payload)
 
 
 def _write_audit(raw):
@@ -65,7 +80,8 @@ def _run(flag, raw):
 
 def main():
     raw = sys.stdin.read()
-    _write_audit(raw)
+    if not _excluded(raw):
+        _write_audit(raw)
     return _run("--hook-submit", raw)
 
 

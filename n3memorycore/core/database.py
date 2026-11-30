@@ -5,7 +5,7 @@ import struct
 
 BUSY_TIMEOUT_SECONDS = 10
 EMBED_DIM = 768
-FTS_TEXT_RULES = "2"
+FTS_TEXT_RULES = "3"
 
 # ---------------------------------------------------------------------------
 # FTS text rules
@@ -29,8 +29,8 @@ def fts_index_text(content: str) -> str:
 
 _FTS_MAX_TERMS = 40  # keeps FTS5 from freezing on huge inputs
 _FTS_CTRL_RE = re.compile(r'[\x00-\x1f\x7f]')
-_CJK_CHAR_RE = re.compile(r'[぀-ヿ㐀-鿿豈-﫿가-힯]')
-_CJK_RUN_RE = re.compile(r'[぀-ヿ㐀-鿿豈-﫿가-힯]+')
+_CJK_CHAR_RE = re.compile(r'[々-〇぀-ヿ㐀-鿿豈-﫿가-힯]')
+_CJK_RUN_RE = re.compile(r'[々-〇぀-ヿ㐀-鿿豈-﫿가-힯]+')
 _HIRAGANA_ONLY_RE = re.compile(r'^[぀-ゟー]+$')
 
 
@@ -370,7 +370,7 @@ def check_exact_duplicate(conn, content, turn_id=None) -> bool:
 
 
 def find_unindexed_memories(conn, limit=200) -> list:
-    """Records missing from memories_vec or memories_fts (NOT IN sub-queries, never a LEFT JOIN
+    """Records missing from memories_vec, memories_fts or memories_fts_bi (NOT IN sub-queries, never a LEFT JOIN
     with vec0). OFFSET is always 0: repaired rows leave the result set."""
     rows = conn.execute(
         "SELECT m.rowid, m.id, m.content, "
@@ -379,6 +379,7 @@ def find_unindexed_memories(conn, limit=200) -> list:
         "FROM memories m "
         "WHERE m.rowid NOT IN (SELECT rowid FROM memories_vec) "
         "   OR m.rowid NOT IN (SELECT rowid FROM memories_fts) "
+        "   OR m.rowid NOT IN (SELECT rowid FROM memories_fts_bi) "
         "ORDER BY m.rowid LIMIT ? OFFSET 0", (limit,)).fetchall()
     return [{"rowid": r[0], "id": r[1], "content": r[2], "has_vec": bool(r[3]), "has_fts": bool(r[4])}
             for r in rows]
