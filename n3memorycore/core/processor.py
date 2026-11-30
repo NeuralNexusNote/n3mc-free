@@ -313,6 +313,82 @@ def add_chunk_prefixes(chunks, role) -> list:
 
 
 # ---------------------------------------------------------------------------
+# Cross-encoder rerank (CPU only, not in the specification)
+# ---------------------------------------------------------------------------
+
+DEFAULT_RERANK_MODEL = "hotchpotch/japanese-reranker-xsmall-v2"
+_reranker = None
+_rerank_name = DEFAULT_RERANK_MODEL
+_rerank_failed_at = None
+_RERANK_PREFIX_RE = re.compile(r"^\[(?:user|claude|note)(?: \d+/\d+)?\] ?")
+
+
+def set_rerank_model(name):
+    """Set the model named by config.json (rerank_model). A changed name drops the loaded model."""
+    global _rerank_name, _reranker, _rerank_failed_at
+    name = name or DEFAULT_RERANK_MODEL
+    if name != _rerank_name:
+        _rerank_name, _reranker, _rerank_failed_at = name, None, None
+
+
+def _load_reranker(name):
+    from sentence_transformers import CrossEncoder
+    return CrossEncoder(name, max_length=512, device="cpu")
+
+
+def get_reranker():
+    """Load the cross-encoder once (CPU). After a failed load, raise at once for MODEL_RETRY_SECONDS."""
+    global _reranker, _rerank_failed_at
+    if _reranker is not None:
+        return _reranker
+    if _rerank_failed_at is not None and time.monotonic() - _rerank_failed_at < MODEL_RETRY_SECONDS:
+        raise RuntimeError("rerank model unavailable")
+    try:
+        _reranker = _load_reranker(_rerank_name)
+        _rerank_failed_at = None
+        return _reranker
+    except Exception as e:  # noqa: BLE001
+        _rerank_failed_at = time.monotonic()
+        print(f"N3MC: could not load the rerank model {_rerank_name} ({type(e).__name__}: {e}); "
+              "results keep their order", file=sys.stderr)
+        raise
+
+
+def rerank_query_text(query, max_chars):
+    """The query the cross-encoder reads: whole when short, else its first and last halves of max_chars."""
+    q = (query or "").strip()
+    if len(q) <= max_chars:
+        return q
+    half = max(1, max_chars // 2)
+    return q[:half] + " … " + q[-half:]
+
+
+def rerank_scores(query, texts):
+    """Relevance of each text to the query (floats; higher = more relevant)."""
+    scores = get_reranker().predict([(query, t) for t in texts], batch_size=16)
+    return [float(x) for x in scores]
+
+
+def _rerank_by_cross_encoder(results, query, cfg):
+    """Reorder the rows by alpha * cross-encoder score + (1 - alpha) * filter_score / top filter_score. Only the
+    order changes (score and filter_score stay). A failure of any kind returns the rows as they were."""
+    if len(results) < 2:
+        return results
+    try:
+        alpha = float(_cfg(cfg, "rerank_alpha"))
+        q = rerank_query_text(query, int(_cfg(cfg, "rerank_query_chars")))
+        ce = rerank_scores(q, [_RERANK_PREFIX_RE.sub("", r["content"], count=1) for r in results])
+        top = max(r["filter_score"] for r in results) or 1.0
+        blend = {id(r): alpha * c + (1 - alpha) * r["filter_score"] / top for r, c in zip(results, ce)}
+        return sorted(results, key=lambda r: (blend[id(r)], r.get("timestamp") or "", r.get("id") or ""),
+                      reverse=True)
+    except Exception as e:  # noqa: BLE001
+        if "rerank model unavailable" not in str(e):
+            print(f"Warning: rerank skipped ({type(e).__name__}: {e})", file=sys.stderr)
+        return results
+
+
+# ---------------------------------------------------------------------------
 # Hybrid search
 # ---------------------------------------------------------------------------
 
@@ -326,6 +402,8 @@ _DEFAULTS = {
     # back with n3memory.SPEC_SEARCH_SETTINGS (vector_min_cos 0.85, fts_stopwords false, 0 for the rest).
     "fts_stopwords": True, "kw_only_min_terms": 3, "top_matches_max": 5, "top_matches_session_max": 2,
     "cross_lang_min_cos": 0.80, "semantic_rescue_min_cos": 0.80, "semantic_rescue_margin": 0.02,
+    # Cross-encoder rerank of the rows before the Top matches are cut (CPU only, not in the specification)
+    "rerank_enabled": True, "rerank_alpha": 0.6, "rerank_query_chars": 300, "rerank_candidates": 20,
 }
 
 def _cfg(cfg, key):
@@ -737,6 +815,16 @@ def hybrid_search(conn, query, cfg=None, session_id=None, since=None, until=None
                 weak_pool[r["rowid"]] = make(r["rowid"], rc if rc is not None else 0.0)
         main = kept
     main = _collapse_identical_content(main)  # 5
+    if _cfg(cfg, "rerank_enabled") and len(main) > 1:  # 5b: the first rerank_candidates rows, then the rest
+        n_rerank = max(2, int(_cfg(cfg, "rerank_candidates")))
+        head = _rerank_by_cross_encoder(main[:n_rerank], query, cfg)
+        if head != main[:n_rerank]:
+            main = head + main[n_rerank:]
+            if _cfg(cfg, "version_order_enabled"):   # the rerank moved rows: versions newest-first again
+                try:
+                    main = _order_versions_newest_first(conn, main, cfg)
+                except Exception as e:  # noqa: BLE001
+                    print(f"Warning: version ordering skipped ({type(e).__name__}: {e})", file=sys.stderr)
     # top_matches_max (not in the specification; 0 = none): a cap on Top matches only
     strong_cap = min(limit, int(_cfg(cfg, "top_matches_max") or 0) or limit)
     # top_matches_session_max (not in the specification; 0 = none): the rows of the current session

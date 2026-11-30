@@ -61,7 +61,7 @@ from .core.database import (
 from .core.processor import (
     embed_passage, cosine_sim_from_l2, hybrid_search,
     chunk_text, add_chunk_prefixes, purify_text, render_memory_context,
-    render_placeholder, sanitize_surrogates, set_embed_model, _fmt_saved, NO_RESULTS,
+    render_placeholder, sanitize_surrogates, set_embed_model, set_rerank_model, _fmt_saved, NO_RESULTS,
 )
 from .core import processor as _processor
 
@@ -113,13 +113,19 @@ DEFAULT_CONFIG = {
     "cross_lang_min_cos": 0.80,
     "semantic_rescue_min_cos": 0.80,
     "semantic_rescue_margin": 0.02,
+    # Cross-encoder rerank on the CPU (not in the specification); rerank_enabled false = the specification
+    "rerank_enabled": True,
+    "rerank_model": "hotchpotch/japanese-reranker-xsmall-v2",
+    "rerank_alpha": 0.6,
+    "rerank_query_chars": 300,
+    "rerank_candidates": 20,
 }
 
 # The specification's values for the search settings above that differ from it. Writing these into
 # config.json gives the search of the specification.
 SPEC_SEARCH_SETTINGS = {"vector_min_cos": 0.85, "fts_stopwords": False, "kw_only_min_terms": 0,
                         "top_matches_max": 0, "top_matches_session_max": 0, "cross_lang_min_cos": 0,
-                        "semantic_rescue_min_cos": 0}
+                        "semantic_rescue_min_cos": 0, "rerank_enabled": False}
 
 # key -> (kind, low, low_inclusive, high)   kind: "int" (JSON integer only) or "num" (int or float)
 _CONFIG_RANGES = {
@@ -145,6 +151,9 @@ _CONFIG_RANGES = {
     "cross_lang_min_cos": ("num", 0, True, 1),
     "semantic_rescue_min_cos": ("num", 0, True, 1),
     "semantic_rescue_margin": ("num", 0, True, 1),
+    "rerank_alpha": ("num", 0, True, 1),
+    "rerank_query_chars": ("int", 20, True, 2000),
+    "rerank_candidates": ("int", 2, True, 1365),
 }
 
 AGENT_NAME = "claude-code"
@@ -525,6 +534,7 @@ def _load_config():
         _clear_notice("config_unreadable")
         _clear_notice("config_type")
         set_embed_model(cfg["embed_model"])
+        set_rerank_model(cfg.get("rerank_model"))
         return cfg
     if state == "bad":
         cfg = dict(DEFAULT_CONFIG)
@@ -536,6 +546,7 @@ def _load_config():
         _CONFIG_RAW = raw
         _CFG = cfg
         set_embed_model(cfg["embed_model"])
+        set_rerank_model(cfg.get("rerank_model"))
         return cfg
     if state == "missing":  # pragma: no cover - created and removed repeatedly
         raise RuntimeError(f"{CONFIG_FILE} could not be created")
@@ -567,6 +578,7 @@ def _load_config():
     _CONFIG_RAW = raw
     _CFG = cfg
     set_embed_model(cfg["embed_model"])
+    set_rerank_model(cfg.get("rerank_model"))
     return cfg
 
 
@@ -1479,6 +1491,7 @@ def _server_port():
 async def lifespan(app_: FastAPI):
     cfg = _server_cfg()
     set_embed_model(cfg["embed_model"])
+    set_rerank_model(cfg.get("rerank_model"))
     try:
         _connect_checked("integrity_check").close()
     except Exception as e:  # noqa: BLE001
@@ -1487,6 +1500,11 @@ async def lifespan(app_: FastAPI):
         _processor.get_model()
     except Exception as e:  # noqa: BLE001
         _err(f"N3MC: the embedding model is not available; saving without vectors ({type(e).__name__}: {e})")
+    if cfg.get("rerank_enabled"):
+        try:
+            _processor.get_reranker()
+        except Exception:  # noqa: BLE001  (get_reranker reported it; searches keep their order)
+            pass
     yield
 
 

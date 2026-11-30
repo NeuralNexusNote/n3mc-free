@@ -343,8 +343,10 @@ cat ~/.n3mc/.memory/audit.log | tail -3
 | `top_matches_session_max` | 2 | Top matches のうち、今のセッション(すでに Claude の文脈にある)の記録の上限。残りはほかのセッションの記録で、足りずに空いた枠は今のセッションの記録で埋める |
 | `cross_lang_min_cos` | 0.80 | 質問と違う言語の記録のうち、最も近いものを Top matches に入れられる |
 | `semantic_rescue_min_cos` / `semantic_rescue_margin` | 0.80 / 0.02 | 最も近い往復が、ほかよりはっきり近いときは Top matches に入れる |
+| `rerank_enabled` | true(指示書は false) | 小さなクロスエンコーダー(CPU)が、質問と各候補を読み合わせて Top matches の候補を並べ直す。変わるのは順序だけ。サーバーの起動時に 1 回読み込む(初回は約 100 MB のダウンロード)。読み込めないときは、並べ直さず元の順序のまま |
+| `rerank_model` / `rerank_alpha` / `rerank_candidates` / `rerank_query_chars` | `hotchpotch/japanese-reranker-xsmall-v2` / 0.6 / 20 / 300 | モデル、クロスエンコーダーの重み(既存の点数との配合)、並べ直す上位の件数、長い質問のうち読む文字数 |
 
-指示書どおりの検索にするには、`vector_min_cos` を 0.85、`fts_stopwords` を false、ほかの設定を 0 にします。前の版が書いた `config.json` では、`vector_min_cos` は書いてある値のままです。
+指示書どおりの検索にするには、`vector_min_cos` を 0.85、`fts_stopwords` を false、`rerank_enabled` を false、ほかの設定を 0 にします。前の版が書いた `config.json` では、`vector_min_cos` は書いてある値のままです。
 
 ### バックアップと復元
 

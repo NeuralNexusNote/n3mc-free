@@ -6,6 +6,16 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [1.9.4] - Unreleased
 
+### Added
+- **Cross-encoder rerank on the CPU (not in the specification).** After the existing ranking has chosen and
+  ordered the Top-match candidates, a small cross-encoder (`hotchpotch/japanese-reranker-xsmall-v2`) reads the
+  question and each of the first `rerank_candidates` (20) rows and reorders them by
+  `rerank_alpha` (0.6) * cross-encoder score + (1 - alpha) * score / top score. Only the order changes; the
+  shown scores do not. Versions of the same content are put back newest-first afterwards. The model loads
+  once when the server starts; if it cannot load, or fails on a query, the order stays as it was. New settings:
+  `rerank_enabled`, `rerank_model`, `rerank_alpha`, `rerank_candidates`, `rerank_query_chars`;
+  `SPEC_SEARCH_SETTINGS` sets `rerank_enabled` to false.
+
 ### Fixed
 - **The previous reply is recovered from the transcript also when it contains a
   raw U+2028, U+2029 or U+0085.** The transcript was split into lines with
