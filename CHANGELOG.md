@@ -114,6 +114,14 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     session, whose records are already in Claude's context; the other slots go
     to other sessions, and slots they leave free go back to the current session
     (a search without a session is not capped)
+  - new: `weak_related_bonus` (0.025): when the weak matches fill up to
+    `min_results`, words that two or more distinct exchanges among the first
+    three Top matches share (and the question does not contain) lift the weak
+    candidates holding them: `weak_related_bonus` × the sum of their two
+    highest IDFs, counted over the Top matches and the weak candidates of the
+    same search only (no extra SQL, no model call). Top matches and their
+    order do not change. This helps a fact told over several exchanges
+    (multi-session conversations such as LoCoMo).
 
   A `config.json` written before keeps its own `vector_min_cos`; missing keys
   are added with their defaults. `vector_min_cos` 0.85, `fts_stopwords` false

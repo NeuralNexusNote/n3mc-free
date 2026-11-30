@@ -112,13 +112,14 @@ DEFAULT_CONFIG = {
     "cross_lang_min_cos": 0.80,
     "semantic_rescue_min_cos": 0.80,
     "semantic_rescue_margin": 0.02,
+    "weak_related_bonus": 0.025,
 }
 
 # The specification's values for the search settings above that differ from it. Writing these into
 # config.json gives the search of the specification.
 SPEC_SEARCH_SETTINGS = {"vector_min_cos": 0.85, "fts_stopwords": False, "kw_only_min_terms": 0,
                         "top_matches_max": 0, "top_matches_session_max": 0, "cross_lang_min_cos": 0,
-                        "semantic_rescue_min_cos": 0}
+                        "semantic_rescue_min_cos": 0, "weak_related_bonus": 0}
 
 # key -> (kind, low, low_inclusive, high)   kind: "int" (JSON integer only) or "num" (int or float)
 _CONFIG_RANGES = {
@@ -144,6 +145,7 @@ _CONFIG_RANGES = {
     "cross_lang_min_cos": ("num", 0, True, 1),
     "semantic_rescue_min_cos": ("num", 0, True, 1),
     "semantic_rescue_margin": ("num", 0, True, 1),
+    "weak_related_bonus": ("num", 0, True, 1),
 }
 
 AGENT_NAME = "claude-code"
