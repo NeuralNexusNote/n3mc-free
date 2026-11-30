@@ -127,7 +127,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   generated from it reports version 1.9.4.
 
 ### Docs
-- README: the ready-made PostgreSQL edition (`n3mc-pro-postgres`) is described
+- README: the ready-made PostgreSQL edition (`n3mc-pro-pg-team`) is described
   as an edition for a team in one organization.
 
 ## [1.9.3] - 2026-11-25
