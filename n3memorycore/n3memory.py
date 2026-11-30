@@ -103,6 +103,7 @@ DEFAULT_CONFIG = {
     "reply_sim_alpha": 0.3,
     "reply_sim_floor": 0.80,
     "reply_sim_span": 0.15,
+    "weak_related_bonus": 0.025,
     # Search improvements (CPU only, not in the specification). The specification's behaviour comes
     # back with SPEC_SEARCH_SETTINGS below (vector_min_cos 0.85, fts_stopwords false, 0 for the rest).
     "fts_stopwords": True,
@@ -112,14 +113,13 @@ DEFAULT_CONFIG = {
     "cross_lang_min_cos": 0.80,
     "semantic_rescue_min_cos": 0.80,
     "semantic_rescue_margin": 0.02,
-    "weak_related_bonus": 0.025,
 }
 
 # The specification's values for the search settings above that differ from it. Writing these into
 # config.json gives the search of the specification.
 SPEC_SEARCH_SETTINGS = {"vector_min_cos": 0.85, "fts_stopwords": False, "kw_only_min_terms": 0,
                         "top_matches_max": 0, "top_matches_session_max": 0, "cross_lang_min_cos": 0,
-                        "semantic_rescue_min_cos": 0, "weak_related_bonus": 0}
+                        "semantic_rescue_min_cos": 0}
 
 # key -> (kind, low, low_inclusive, high)   kind: "int" (JSON integer only) or "num" (int or float)
 _CONFIG_RANGES = {

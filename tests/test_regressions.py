@@ -344,7 +344,7 @@ class TestWeakMatches:
     @pytest.mark.parametrize("seed_turns, bonus, expected", [
         (("a", "b"), 0.025, "[user] Amber was found in the attic"),
         (("a", "a"), 0.025, "[user] Spare lantern"),   # one turn alone does not corroborate a word
-        (("a", "b"), 0, "[user] Spare lantern"),       # weak_related_bonus 0: the specification's order
+        (("a", "b"), 0, "[user] Spare lantern"),       # weak_related_bonus 0: filter_score order
     ])
     def test_words_shared_by_distinct_top_turns_lift_a_weak_match(self, conn, seed_turns, bonus, expected):
         add(conn, "[user] Amber marker", vec_with_cos(0.95, other=1), turn_id=seed_turns[0])
@@ -358,9 +358,10 @@ class TestWeakMatches:
             ("[user] Amber marker", False), ("[claude] Amber trail", False), (expected, True)]
         assert "c" not in res["pairs"] and "d" not in res["pairs"]
 
-    def test_weak_related_bonus_default_and_spec_value(self):
+    def test_weak_related_bonus_default(self):
         assert n3memory.DEFAULT_CONFIG["weak_related_bonus"] == 0.025
-        assert n3memory.SPEC_SEARCH_SETTINGS["weak_related_bonus"] == 0
+        assert "weak_related_bonus" not in n3memory.SPEC_SEARCH_SETTINGS  # in the specification
+        assert processor._cfg(None, "weak_related_bonus") == 0.025
 
     def test_fill_to_min_results(self, conn):
         self._base(conn)
