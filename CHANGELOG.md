@@ -6,6 +6,24 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [1.9.4] - Unreleased
 
+### Added
+- **Cross-encoder rerank on the CPU (specification §5, step 5b).** After the existing ranking has chosen and
+  ordered the Top-match candidates, a small cross-encoder (`hotchpotch/japanese-reranker-xsmall-v2`, about
+  150 MB) reads the question and each of the first `rerank_candidates` (20) rows and reorders them by
+  `rerank_alpha` (0.6) * cross-encoder score + (1 - alpha) * filter_score / top filter_score. Only the order
+  changes; the shown scores do not. Versions of the same content are put back newest-first afterwards. The
+  model loads once when the server starts; if it cannot load, or fails on a query, the order stays as it was.
+  Settings: `rerank_enabled`, `rerank_model`, `rerank_alpha`, `rerank_candidates`, `rerank_query_chars`.
+- **No Top matches for a fact question that no stored record answers (specification §5, step 6b).** For a
+  short question that asks for a fact (when, who, where, how much, ...), when no row reaches
+  `evidence_min_rerank` (0.1; `evidence_min_rerank_latin` 0.02 for a question without kana or kanji) by the
+  rerank model, the rows are shown only as weak matches with a note that they do not answer the question, and
+  `/search` returns `"no_evidence": true`. Setting: `evidence_gate_enabled`.
+- **The same chunk is not injected twice** (`pair_dedupe_enabled`): a chunk shown under Top matches appears in
+  the Q-A exchange as `_(shown above as [n])_`.
+- The review prompts of the recommended workflow (Phase 3) add a second prompt that asks to reduce answers
+  presented from records that are only related.
+
 ### Fixed
 - **The previous reply is recovered from the transcript also when it contains a
   raw U+2028, U+2029 or U+0085.** The transcript was split into lines with
@@ -96,6 +114,8 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   exchange is read with `--show-turn` (no code change).
 
 ### Changed
+- A row that collapses identical content now takes every value except its ranking values from the newest
+  record (before, only id, timestamp, turn_id, agent_name, session_id and rowid were moved).
 - **Search improvements on by default (code only, not in the spec).** The
   code was generated again from the specification, which dropped the search
   settings of 1.9.1; they are back, with one more:
@@ -136,7 +156,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   generated from it reports version 1.9.4.
 
 ### Docs
-- README: the ready-made PostgreSQL edition (`n3mc-pro-postgres`) is described
+- README: the ready-made PostgreSQL edition (`n3mc-pro-pg-team`) is described
   as an edition for a team in one organization.
 
 ## [1.9.3] - 2026-11-25

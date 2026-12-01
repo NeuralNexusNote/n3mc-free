@@ -30,10 +30,24 @@ import os
 import subprocess
 from datetime import datetime, timezone
 
+from . import exclusion
 from .paths import AUDIT_LOG, python_cmd
 
 HOOK_NAME = "Stop"
 RAW_MAX = 4096
+
+
+def _excluded(raw):
+    """A reply that carries a credential, or whose turn was refused by the user: no audit line."""
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        return False
+    if not isinstance(payload, dict):
+        return False
+    return (exclusion.is_marked(payload.get("session_id") or None,
+                                exclusion.read_turn_id(payload.get("session_id") or None))
+            or exclusion.payload_has_secrets(payload))
 
 
 def _write_audit(raw):
@@ -66,7 +80,8 @@ def _run(flag, raw=None):
 
 def main():
     raw = sys.stdin.read()
-    _write_audit(raw)
+    if not _excluded(raw):
+        _write_audit(raw)
     rc = _run("--save-claude-turn", raw)
     _run("--stop")
     return rc

@@ -126,6 +126,8 @@ pip install fastapi uvicorn pydantic sqlite-vec sentence-transformers uuid7 psut
 > Then run `pip install -e . --no-deps` at the repository root, also automatically. This is what creates the console scripts (`n3mc`, `n3mc-hook`, `n3mc-stop-hook`). Without it `n3mc --init` (the definition of done in §6) cannot run, and the hooks fall back to the `python -m` form.
 
 > **⚠️ First-run download**: `sentence-transformers` downloads the `multilingual-e5-base` model (~1.1 GB) on first server start. This can take **2–10 minutes** — the server will appear unresponsive during this time, which is expected. Subsequent startups complete in seconds once cached.
+>
+> It then also downloads the rerank model `hotchpotch/japanese-reranker-xsmall-v2` (about 150 MB; §5 "Search Result Filtering and Ordering", step 5b) once. If it cannot be fetched, search runs without the rerank (it does not stop). No extra pip package is needed (it uses `CrossEncoder` from `sentence-transformers`).
 
 > **Important: Character Limits (Design Constraints for Implementation)**
 > - Hook auto-save: **Complete preservation guaranteed**. Long content is chunked via `core.processor.chunk_text(max_chars=400, overlap=40)` (paragraph → sentence → hard window) and saved as multiple records (`[claude 1/N]`..`[claude N/N]` / `[user 1/N]`..`[user N/N]`). No truncation.
@@ -170,6 +172,7 @@ n3mc-free/                       # Repository root
 │   ├── test_processor.py
 │   ├── test_regressions.py      # regression tests (no model needed, §7 Layer 5)
 │   ├── test_search_port.py # search: Japanese FTS grams, bigram index, skipped system inputs, reply re-rank (no model needed, §7 Layer 5)
+│   ├── test_rerank.py           # rerank, no-evidence judgement, no chunk twice, values of a collapsed row (no model needed, §7 Layer 5)
 │   ├── test_chunk_and_hook_paths.py   # chunk length bound, Windows hook paths (no model needed, §7 Layer 5)
 │   └── test_index_meta.py       # meta table, model mismatch notice, --reembed (no model needed, §7 Layer 5)
 └── .claude/                     # Project-scoped Claude Code config (tracked)
@@ -321,6 +324,8 @@ text_to_embed = "query: " + keyword
 
 The embedding model is the `embed_model` field in `~/.n3mc/config.json` (default `intfloat/multilingual-e5-base`, written into the file on first start). There is **no environment-variable override**: `config.json` always contains `embed_model`, so a `$N3MC_EMBED_MODEL` variable would never take effect (do not add one), and §3 allows the model to be changed only by a human editing `config.json`.
 
+**Local snapshot**: when `SentenceTransformer(name)` fails, `_load_model` looks for the complete local snapshot of the same model without any network access (`huggingface_hub.snapshot_download(name, local_files_only=True)`) and loads from that path. When no complete snapshot exists, the original error is raised. With a complete cache, embedding works offline.
+
 **Load failures**: if the model cannot be loaded (offline first start, no Hugging Face cache, a misspelled `embed_model`), do not retry the load on every save and search. After a failure, `get_model()` raises immediately without trying again for 60 seconds (`MODEL_RETRY_SECONDS`), so saves fall back to records without vectors (re-indexed by a later `--repair`) and searches run keyword-only with the `embed_query` warning (§5) instead of each waiting for a download attempt. Print one line to stderr per failed attempt (at most once a minute).
 
 Examples a user might configure:
@@ -382,7 +387,7 @@ from .core.database import (
 from .core.processor import (
     embed_passage, cosine_sim_from_l2, hybrid_search,
     chunk_text, add_chunk_prefixes, purify_text, render_memory_context,
-    render_placeholder, sanitize_surrogates, set_embed_model, _fmt_saved, NO_RESULTS,
+    render_placeholder, sanitize_surrogates, set_embed_model, set_rerank_model, _fmt_saved, NO_RESULTS,
 )
 from .core import processor
 ```
@@ -397,7 +402,7 @@ from .paths import AUDIT_LOG, python_cmd
 The names not described elsewhere in this document:
 
 - `core/database.py`: `get_meta(conn, key)` returns the value of a `meta` key or `None`; `set_meta(conn, key, value, commit=True)` and `delete_meta(conn, key, commit=True)` write and delete one key (§3.5 "Index metadata"); `vec_table_dim(conn)` returns the dimension of `memories_vec` read from the table itself, or `None`.
-- `core/processor.py`: `set_embed_model(name)` sets the model named by `embed_model` of `config.json` (used when `get_model()` is called without a name); `NO_RESULTS` is the line `_No relevant memories found._`; `_fmt_saved(ts)` formats the `saved=` time (local time).
+- `core/processor.py`: `set_embed_model(name)` sets the model named by `embed_model` of `config.json` (used when `get_model()` is called without a name); `set_rerank_model(name)` sets the model named by `rerank_model` of `config.json` (a changed name drops the loaded model); `get_reranker()` loads the rerank model once (§5 step 5b); `NO_RESULTS` is the line `_No relevant memories found._`; `NO_EVIDENCE_NOTE` is the sentence of §5 step 6b; `_fmt_saved(ts)` formats the `saved=` time (local time).
 - `sanitize_surrogates(obj)` lives in `core/processor.py`: it removes lone surrogates from a string, and recursively from the strings of a `dict` or `list` (keeps a complete surrogate pair as its character; `None` and other values are returned as they are). `purify_text` calls it on its input before it replaces code blocks, so every path that saves through `purify_text` is cleaned too.
 - `paths.py`: `SERVER_LOG` (`.memory/server.log`), `SERVER_START_FAILED` (the marker `.memory/server_start_failed`, §3 "Starting the server"), `TURN_ID_FILE` (`.memory/turn_id.txt`, used when there is no `session_id`) and `python_cmd()` ("Safe import path" below).
 
@@ -538,7 +543,16 @@ Complete `config.json` schema (auto-initialize any missing fields with the defau
   "reply_sim_alpha":      0.3,
   "reply_sim_floor":      0.80,
   "reply_sim_span":       0.15,
-  "weak_related_bonus":   0.025
+  "weak_related_bonus":   0.025,
+  "rerank_enabled":       true,
+  "rerank_model":         "hotchpotch/japanese-reranker-xsmall-v2",
+  "rerank_alpha":         0.6,
+  "rerank_query_chars":   300,
+  "rerank_candidates":    20,
+  "evidence_gate_enabled": true,
+  "evidence_min_rerank":  0.1,
+  "evidence_min_rerank_latin": 0.02,
+  "pair_dedupe_enabled":  true
 }
 ```
 
@@ -553,6 +567,9 @@ Complete `config.json` schema (auto-initialize any missing fields with the defau
 - `version_order_enabled` / `version_sim_threshold` / `version_min_chars`: Ordering newer versions of the same content first (§5). `0.98` was also measured with `multilingual-e5-base`.
 - `reply_sim_rerank_enabled` / `reply_sim_alpha` / `reply_sim_floor` / `reply_sim_span`: Re-ranking by similarity to the reply (§5 "Search Result Filtering and Ordering", step 2b). Off by default. `0.80` and `0.15` were measured with `multilingual-e5-base`; another embedding model changes the cosine range, so re-measure them.
 - `weak_related_bonus`: The weight of the related-term bonus used when weak matches are filled in (default `0.025`; §5 "Search Result Filtering and Ordering", step 7). Set to `0` to disable the bonus.
+- `rerank_enabled` / `rerank_model` / `rerank_alpha` / `rerank_query_chars` / `rerank_candidates`: re-ranking the top results with a CPU cross-encoder (§5 step 5b). `false` turns it off.
+- `evidence_gate_enabled` / `evidence_min_rerank` / `evidence_min_rerank_latin`: keeping rows out of Top matches for a fact question that no stored record answers (§5 step 6b). The floor is `evidence_min_rerank` for a question with kana or kanji and `evidence_min_rerank_latin` for one with neither. It does nothing while `rerank_enabled` is `false`.
+- `pair_dedupe_enabled`: a chunk printed under Top matches is not printed again in the Q-A exchanges (§5 "Q-A Pairing Contract", 5).
 - `dedup_threshold` and `context_char_limit` from v1.3.x are **removed**. If they remain in an existing `config.json`, they are ignored (no need to delete them).
 - Write values without quotes (`"vector_min_cos": 0.83`). Values of the wrong type or outside the allowed range are ignored (§3.5 "Allowed values").
 - Editing `config.json` changes `code_version`, so the next command automatically restarts the server and the new values take effect.
@@ -581,8 +598,10 @@ Final Score = (cos_sim × 0.7 + keyword_relevance × 0.3) × time_decay × b_ses
 | `keyword_relevance(bm25, max_abs, threshold, small_db=False)` | `keyword_relevance` (below). `bm25` is the raw `bm25()` value, `max_abs` the largest `-bm25` of that table's results, `threshold` is `bm25_min_threshold`, `small_db` is true while `memories` holds 2 or fewer rows (the exception below) |
 | `b_session(record_session, current_session)` | `1.0` when both are equal and `current_session` is not `None`, otherwise `0.6` |
 | `combined_score(cos_sim, keyword_relevance, time_decay, b_session)` | the pair `(score, filter_score)` (table "`time_decay` and `b_session` order; they do not filter" below) |
-| `hybrid_search(conn, query, cfg, session_id=None, since=None, until=None)` | the whole search of §5 "Search Result Filtering and Ordering": `{"results", "pairs", "pairs_omitted"}` as in §4.5 "Response Format"; an empty query gives empty values |
-| `render_memory_context(query, data, notices=None)` | the `# Recalled Memory Context` text made from that `data` (§5), with `notices` (a list of messages) at the top |
+| `hybrid_search(conn, query, cfg, session_id=None, since=None, until=None)` | the whole search of §5 "Search Result Filtering and Ordering": `{"results", "pairs", "pairs_omitted"}` as in §4.5 "Response Format" (plus `"no_evidence": true` when step 6b finds no evidence); an empty query gives empty values |
+| `render_memory_context(query, data, notices=None, dedupe_pairs=False)` | the `# Recalled Memory Context` text made from that `data` (§5), with `notices` (a list of messages) at the top; `dedupe_pairs` is §5 "Q-A Pairing Contract", 5, and the hook's search passes the value of `pair_dedupe_enabled` |
+| `is_fact_question(query)` / `evidence_floor(query, cfg)` | for §5 step 6b: whether the query asks for a stored fact / the lowest model score that counts as evidence |
+| `rerank_query_text(query, max_chars)` / `rerank_scores(query, texts)` | for §5 step 5b: the query given to the model / the model's score of each text (a list of floats) |
 | `render_placeholder(text, notices=None)` | the output without results: the heading `# Recalled Memory Context`, a blank line, the notices, then the line `text` (for example `_(memory search unavailable: …)_`) |
 
 **cos_sim (Mathematical Correctness)**:
@@ -692,7 +711,7 @@ INSERT INTO memories_fts(rowid, content) VALUES (?, strip_fts_punctuation(fts_in
 # join with OR.
 _FTS_MAX_TERMS = 40  # Prevent FTS5 freeze on large text input
 _FTS_CTRL_RE = re.compile(r'[\x00-\x1f\x7f]')
-_CJK_CHAR_RE = re.compile(r'[぀-ヿ㐀-鿿豈-﫿가-힯]')
+_CJK_CHAR_RE = re.compile(r'[々-〇぀-ヿ㐀-鿿豈-﫿가-힯]')
 _HIRAGANA_ONLY_RE = re.compile(r'^[぀-ゟー]+$')
 
 def _build_fts_query(query: str) -> str:
@@ -720,13 +739,15 @@ def _build_fts_query(query: str) -> str:
 - **Why OR**: do not join the quoted terms with AND (FTS5's implicit operator). The hook uses the whole user message as the query, so with AND a sentence such as `what is the quick fox doing in my DB` would return 0 rows even when a record contained `quick` and `fox`, and a Japanese sentence without spaces would be one long term that matched only a record containing that exact sentence. The keyword part (30 %) of the score would therefore be almost always 0 in automatic searches. With OR, a record matches when it contains any term, and FTS5's `bm25()` ranks records with more and rarer terms higher. Terms shorter than 3 characters never match under trigram and are dropped.
 - **Why CJK words are split into 3-character grams**: without the split, a Japanese sentence without punctuation is one term and matches only a record containing that exact sentence. On a real N3MC-Pro DB (200 recent prompts), only 33% of the prompts got any FTS hit without the split; with the grams OR-ed, 97% did, and `bm25()` ranks records by how many and how rare the shared grams are. Hiragana-only grams (`してく`, `ください`) appear in most records and are dropped. This also turns a space-separated query (English) into OR of its words.
 
+**CJK characters**: `_CJK_CHAR_RE` also covers `々` `〆` `〇` (U+3005–U+3007), so `佐々木` and `時々` stay one run. The rules version is `"3"`: a DB marked `"2"` is rebuilt by `/repair` as described below.
+
 **CJK bigram index (`memories_fts_bi`)**: the trigram index cannot match a 2-character word (`記憶`, `設定`, `PR`). A second standalone FTS5 table (`tokenize='unicode61'`) stores `bigram_text(fts_index_text(content))`: after `strip_fts_punctuation`, each CJK run (a run of `_CJK_CHAR_RE` characters) becomes its overlapping 2-character grams and other runs stay whole (`N3MCの設定` → `N3MC の設 設定`).
 
 - `insert_memory` writes both tables. **Every delete path** deletes from both (see above).
 - The query side (`build_bigram_query`) OR-s the query's bigram tokens, quoted. Hiragana-only tokens are dropped when anything else is left; a 1-character non-CJK token is dropped.
 - `hybrid_search` always searches both tables (`search_fts` and `search_fts_bigram`) and merges them as described under "keyword_relevance". If the bigram search fails, continue with the trigram results.
-- Records saved before the table existed are indexed once by `--repair` (key `fts_bigram` of the `meta` table, §3.5; not limited by `max_records`, since it embeds nothing).
-- **When the rules for the indexed text change, `/repair` rebuilds it once**: the version of the rules of `fts_index_text` is the constant `FTS_TEXT_RULES = "2"`. When the `meta` key `fts_text_rules` differs from it (including when it is missing), `/repair` reads all rows in `rowid` order, 200 at a time, deletes the rows with that rowid from `memories_fts` and `memories_fts_bi`, and inserts them again with the text of the current rules (also into a table that had no row). It proceeds like the FTS punctuation cleaning (§3.5 "Migration Batch Processing": keyset, position in the `meta` key `fts_text_cursor`, obeys `max_records`). When it has read to the end, it writes `fts_text_rules` and deletes `fts_text_cursor`. On a new DB too, the first `/repair` writes `fts_text_rules`. Without the rebuild, old rows keep words such as `[claude]`.
+- Records saved before the table existed are indexed once by `--repair` (key `fts_bigram` of the `meta` table, §3.5; shares the `max_records` budget with the other steps; its marker is written only when every row is indexed).
+- **When the rules for the indexed text change, `/repair` rebuilds it once**: the version of the rules of `fts_index_text` is the constant `FTS_TEXT_RULES = "3"`. When the `meta` key `fts_text_rules` differs from it (including when it is missing), `/repair` reads all rows in `rowid` order, 200 at a time, deletes the rows with that rowid from `memories_fts` and `memories_fts_bi`, and inserts them again with the text of the current rules (also into a table that had no row). It proceeds like the FTS punctuation cleaning (§3.5 "Migration Batch Processing": keyset, position in the `meta` key `fts_text_cursor`, obeys `max_records`). When it has read to the end, it writes `fts_text_rules` and deletes `fts_text_cursor`. On a new DB too, the first `/repair` writes `fts_text_rules`. Without the rebuild, old rows keep words such as `[claude]`.
 - Why (measured in N3MC-Pro, 138 labeled questions): removing the bigram index lowered MRR by 0.046 (95% interval −0.089 to −0.007).
 
 > **⚠️ Quoting each term is mandatory**: Even after punctuation stripping, ASCII symbols such as `\ / # = @ * $ % + ^ ~ |` and bare `AND` / `OR` / `NOT` / `NEAR` remain. Passing them to `MATCH` as-is causes an FTS5 syntax error (`fts5: syntax error near "\"`, etc.), `/search` returns HTTP 500, and memory injection degrades to "memory search unavailable" (observed on about 12% of prompts). Wrapping each term as an FTS5 string `"..."` makes symbols and operators match literally. (The quoted terms are joined with `OR`; the `OR` written between them is outside the quotes and is the operator, while a user's `OR` inside a term stays literal.)
@@ -925,8 +946,10 @@ Users edit `config.json` by hand (e.g. to tune `vector_min_cos`), so assume it m
 | `min_results` | integer | ≥ 0 |
 | `half_life_days` | number (int or float) | > 0 |
 | `bm25_min_threshold` | number | ≥ 0 |
-| `min_score`, `vector_min_cos`, `relative_min_score_ratio`, `version_sim_threshold`, `reply_sim_alpha`, `reply_sim_floor`, `weak_related_bonus` | number | 0–1 |
+| `min_score`, `vector_min_cos`, `relative_min_score_ratio`, `version_sim_threshold`, `reply_sim_alpha`, `reply_sim_floor`, `rerank_alpha`, `evidence_min_rerank`, `evidence_min_rerank_latin`, `weak_related_bonus` | number | 0–1 |
 | `reply_sim_span` | number | > 0 |
+| `rerank_query_chars` | integer | 20–2000 |
+| `rerank_candidates` | integer | 2–1365 |
 
 - "Integer" means a JSON integer (`2000`). A float such as `2000.0` is **not** accepted, even when its value is whole: these keys are used as slice bounds and counts (`user_text[:search_query_max_chars]`): accepting `2000.0` would make every `--hook-submit` fail with `TypeError` before searching, and the user message would never reach the DB (it would only be in `audit.log`). A negative `server_port` or `half_life_days: 0` must not pass the check either.
 - Out-of-range values are treated exactly like wrongly typed ones: that key alone uses its default and the `config_type` notice names it.
@@ -962,7 +985,7 @@ Bulk migrations inside `/repair` (vector re-indexing, FTS punctuation cleaning) 
 
 **No write lock while embedding**: the vector repair computes the embeddings of the whole batch first, outside any transaction (an open one is committed before), and only then inserts the batch's `memories_vec` / `memories_fts` / `memories_fts_bi` rows and commits — the same order as `--reembed`. (If the first `INSERT … memories_vec` opened the write transaction while the rest of the batch — up to 200 records — was still being embedded, a `/buffer` that arrived meanwhile would wait for the busy timeout and fail with `database is locked`, and so would its `_buffer_direct` fallback, so the prompt would not be saved.) **Check again before writing**: after the embeddings, take the write lock with `BEGIN IMMEDIATE`, and for each row of the batch check that the `memories` row still exists and is the same record (same `id` or `content`) and that `memories_fts` / `memories_fts_bi` / `memories_vec` still have no row for that rowid; write only what is missing. Rows another call (a hook in another window, a manual `--repair`) has filled meanwhile, and rows deleted meanwhile, are skipped. (Without this check, when two calls read the same unrepaired row, the later one would stop with `UNIQUE constraint failed on memories_vec primary key`.)
 
-**Per-call limit for hooks**: `/repair` accepts an optional body `{"max_records": int}`. `--hook-submit` sends `{"max_records": 200}` (one batch), so a large backlog — e.g. many records saved through `_buffer_direct` while another folder's server held the port — is worked off a batch per turn instead of blocking one prompt for minutes. `n3mc --repair` sends no limit and processes everything. The one-time migrations (FTS punctuation cleaning, vector re-index) follow the same limit; their markers are written only when the migration has finished. **How the limit is counted**: `max_records` is one budget per call, shared in this order by the FTS punctuation cleaning, the FTS text rebuild (§3 "CJK bigram index") and the vector repair. Each step uses up the number of rows it **read**, whether or not it changed them, and a step that finds the budget used up does not run. The bigram fill is not limited (§3).
+**Per-call limit for hooks**: `/repair` accepts an optional body `{"max_records": int}`. `--hook-submit` sends `{"max_records": 200}` (one batch), so a large backlog — e.g. many records saved through `_buffer_direct` while another folder's server held the port — is worked off a batch per turn instead of blocking one prompt for minutes. `n3mc --repair` sends no limit and processes everything. The one-time migrations (FTS punctuation cleaning, vector re-index) follow the same limit; their markers are written only when the migration has finished. **How the limit is counted**: `max_records` is one budget per call, shared in this order by the FTS punctuation cleaning, the FTS text rebuild (§3 "CJK bigram index") and the vector repair. Each step uses up the number of rows it **read**, whether or not it changed them, and a step that finds the budget used up does not run. The fill of `memories_fts_bi` for old rows takes its rows from the same budget (§3). The vector repair also selects rows that are missing only from `memories_fts_bi` (`find_unindexed_memories` checks `memories_vec`, `memories_fts` and `memories_fts_bi`) and re-inserts the missing bigram row.
 
 **A failed write stops the repair and is reported**: when writing a batch fails (for example a vector whose dimension differs from `memories_vec`), roll that batch back, stop, and answer `/repair` with HTTP 500 whose `detail` is `repair stopped after <n> record(s): <error>`; batches already committed stay. `--repair` prints that `detail` and exits with status 1. `--hook-submit` prints one stderr line and goes on with the search and the save, as for any failed `/repair`. Answering `{"status": "ok", "count": 0}` would make a repair that could not write look like one with nothing left to do.
 
@@ -1034,7 +1057,7 @@ python -m n3memorycore.n3memory --recall-thread <turn_id> [--before N] [--after 
 - Defaults: `--before 2`, `--after 2`.
 - Uses the existing `idx_memories_turn_id` index. No new index required.
 - Output format matches `--list` (tab-separated; `--format jsonl` supported), ending with `Total: N records`.
-- **Which rows**: take the smallest and the largest `rowid` of the target turn. The N preceding turns are the N distinct `turn_id`s (not NULL, not the target) with the largest `MAX(rowid)` below the target's smallest rowid; the N following turns are those with the smallest `MIN(rowid)` above the target's largest rowid. Rows whose `turn_id` is NULL are never counted as a turn. Print every row of the selected turns in `rowid` order. When there is no DB file, print `No DB found at <path>` to stderr and exit with status 1.
+- **Which rows**: take the smallest and the largest `rowid` of the target turn and its `session_id`. Only turns of that same session are counted: a turn of another session is never returned, even when it was saved in between. A target whose records have no `session_id` (an old DB) returns only itself. The N preceding turns are the N distinct `turn_id`s (not NULL, not the target, same `session_id`) with the largest `MAX(rowid)` below the target's smallest rowid; the N following turns are those with the smallest `MIN(rowid)` above the target's largest rowid. Rows whose `turn_id` is NULL are never counted as a turn. Print every row of the selected turns in `rowid` order; read them in batches of at most 8 `turn_id`s, so that no query exceeds SQLite's limit on bound variables. When there is no DB file, print `No DB found at <path>` to stderr and exit with status 1.
 - **`--format jsonl` keys**: `--list` prints one object per record with the keys `id, timestamp, agent_name, content`; `--recall-thread` prints `id, timestamp, agent_name, turn_id, content` (`ensure_ascii=False`). With `--format jsonl`, neither command prints the `Total:` line, so every line of stdout is one JSON object.
 - **Operational rule**: When the snippet returned by `--search` is insufficient, Claude SHOULD pass the hit's `turn_id` to `--recall-thread` to retrieve surrounding context. End users do not need to invoke this command directly.
 
@@ -1489,6 +1512,11 @@ Reads the UserPromptSubmit JSON from stdin. Claude Code sends `session_id`, `tra
 
 - **Image-only prompts**: when `_extract_text()` returns nothing (the prompt is only images), still generate a **new** `turn_id` and write it to `turn_id_<session>.txt`; only the `[user]` save is skipped. Otherwise the reply to the image would be saved under the previous question's `turn_id` (the Stop hook does not clear the file) and appear as part of an unrelated exchange.
 - **Typed text that is valid JSON**: `_extract_text()` treats a string `prompt` as a multimodal array **only when it parses as a non-empty JSON array whose elements are all objects with a string `type` key** (`[{"type":"text",…},{"type":"image",…}]`). Any other prompt is the user's own text and is returned unchanged, including text that happens to be valid JSON: `[1, 2, 3]`, `["apple", "banana"]`, `[]`, `[{"id": 1}]`. If every string that parses as a JSON array were read as a multimodal array, a prompt that is only such an array would become empty: it would not be searched and not be saved to the DB (it would only be in `audit.log`). The text of a multimodal array is taken by `_strip_images(payload)`: it joins with `\n` the `text` of the parts whose `type` is `"text"` (and parts that are plain strings), drops image and every other part, and returns `""` when no text is left; a string is returned unchanged. `--save-claude-turn` applies it too when `last_assistant_message` is an array.
+- **Save refusals and credentials**: before the audit line, the search and the DB, `n3memorycore/exclusion.py` (standard library and `paths` only) drops a turn in these cases. (a) The prompt is an explicit save refusal in Japanese or English (`この会話の保存はやめてください`, `覚えないでください`, `Please don’t save this reply` with a straight or curly apostrophe, `off the record`; instructions separated by Unicode line breaks count). (b) The prompt, or any string of the event (also a key/value pair of a nested object), holds a credential: a private-key header, a service token (`sk-…`, `ghp_…`, `github_pat_…`, `AKIA…`, `AIza…`), a Bearer token, or an assignment such as `api_key`, `access_token`, `secret`, `password`, `パスワード` with a secret-looking value (quoted JSON keys and values in backticks included). Questions about an implementation (`この関数は結果を保存しないで返すように直して`), environment-variable references, dummy values such as `xxxxxx` and `API key: 環境変数から読みます` are not credentials. Short texts such as `ok` are recorded.
+  - A refused or credential prompt: `--hook-submit` writes no audit line (the `n3mc-hook` entry point checks the same rule before Step 0), does not search or save, creates the new `turn_id`, and creates the empty file `.memory/skip_<sha256(session_id + NUL + turn_id)>`. It prints the placeholder with the notice `This turn was excluded from memory (a save refusal or a credential was detected).` — never the text itself.
+  - The reply of that turn: `--save-claude-turn` (and the Stop entry point, before its audit line) finds the `skip_` file for `(session_id, current turn_id)` and drops the reply. A reply that holds a credential is dropped as well; a prompt that was already saved stays.
+  - The completion of a previous reply (the next `--hook-submit`, from `last_assistant_message` or the transcript) is dropped under the same two rules and adds the notice to the output.
+  - `skip_` files older than 30 days are removed by the housekeeping of `--stop`.
 - **Skip system inputs**: If the user message starts with one of `_SYSTEM_PROMPT_PREFIXES` (`<task-notification>`, `<agent-message from=` and `<system-reminder>`) — input the user did not type, such as completion notices from background tasks, a subagent's report or an app notice — do not repair, save, or search, and **do not assign a new `turn_id`** (Claude's reply to that notice goes into the current exchange's `turn_id`). Write a line `{"hook": "UserPromptSubmit", "stage": "skipped", "reason": "system_prompt"}` to `audit.log`, print the empty result (`_No relevant memories found._`) to stdout, and exit. Add any other system inputs found later to `_SYSTEM_PROMPT_PREFIXES`. **User text after leading `<system-reminder>` blocks**: the app may send a `<system-reminder>…</system-reminder>` block in front of the user's message (for example, the first message of a side chat in the desktop app). When the message starts with `<system-reminder>`, first remove every `<system-reminder>…</system-reminder>` block that follows one another at the start, and strip the surrounding whitespace of the rest. When the rest is not empty and does not start with one of `_SYSTEM_PROMPT_PREFIXES`, it is text the user typed: treat it as the user message and repair, save and search as usual, with a new `turn_id` (both the save and the search use the text with the blocks removed). When the rest is empty, starts with a system input again, or a closing `</system-reminder>` tag is missing, skip as before.
 - When the port belongs to another folder's server, follow §3 "When the port belongs to another folder's server" (save directly, do not search).
 
@@ -1520,7 +1548,8 @@ Reads the same Stop-hook JSON from stdin, extracts `last_assistant_message`, app
     {"id": "...", "content": "...", "score": 0.4120, "timestamp": "...", "turn_id": "...", "weak": true}
   ],
   "pairs": {"<turn_id>": [{"id": "...", "content": "...", "timestamp": "..."}, ...]},
-  "pairs_omitted": {"<turn_id>": <number of chunks omitted due to pair_max_chars>}
+  "pairs_omitted": {"<turn_id>": <number of chunks omitted due to pair_max_chars>},
+  "no_evidence": true   // only when §5 step 6b finds no evidence
 }
 
 // "weak": true for the weak matches added by the minimum-results fill
@@ -1560,7 +1589,7 @@ N3MC is marketed as **complete preservation** (完全保存). The hook write pat
    - **Sentence ends**: a sentence ends at `.` `!` `?` followed by whitespace, **or** at `。` `！` `？` (no whitespace needed). With the ASCII marks alone, Japanese text without blank lines would fall through to the 400-character hard window and be cut mid-sentence.
    - **Length bound**: no chunk is longer than `max_chars`, overlap and separator included. When the previous chunk's 40-character tail, the separator and the next part would together exceed `max_chars`, the tail is shortened to fit (to nothing when the part alone fills the chunk; the separator is then dropped too). A part longer than `max_chars` goes to the hard window, whose windows are at most `max_chars` long. Why: if the tail were added without checking, `chunk_text('x' * 10 + '\n\n' + 'y' * 400)` would return a 412-character chunk; for Japanese text, where a character is about one token, that moves a chunk toward the embedding model's 512-token input limit, beyond which the text is not embedded.
    - **What "character-for-character" covers**: every character of the message is in some chunk, in order. The chunk boundaries are not byte-exact: paragraphs are stripped and re-joined with one blank line (`\n\n`), sentences with one space, and neighbouring chunks share up to 40 characters of overlap. Joining the chunks therefore does not reproduce the original whitespace between paragraphs and sentences; `audit.log` keeps the raw input.
-3. NO length filter, NO skip-pattern filter. Fenced code blocks ARE substituted with `[code omitted]` per documented product design (applied once to the **whole** message before chunking — §5.4); this is the single documented exception and applies to conversation records only (source code is not in scope of complete recording). N3MemoryCore records conversation text, not source code. Inline backtick spans are preserved.
+3. NO length filter, NO skip-pattern filter (the only turns left out are those of §4.5 "Save refusals and credentials"). Fenced code blocks ARE substituted with `[code omitted]` per documented product design (applied once to the **whole** message before chunking — §5.4); this is the single documented exception and applies to conversation records only (source code is not in scope of complete recording). N3MemoryCore records conversation text, not source code. Inline backtick spans are preserved.
 4. An append-only JSONL audit log at `~/.n3mc/.memory/audit.log` is written BEFORE anything can fail. This is the last-resort authoritative transcript. Every hook invocation (UserPromptSubmit + Stop) writes one JSON record: `{"ts", "hook", "raw", "payload"}`.
 5. On HTTP POST failure to the embedding server, writes fall back to `_buffer_direct` (direct SQLite insert without an embedding; re-indexed by the next `--repair`). Silent drops are forbidden; every failure path either succeeds via fallback or emits to stderr.
 6. Image-only prompts still trigger repair + search + Claude-turn save + audit-log entry, and still start a new `turn_id`. Only Step 4 (user save) is skipped because there is no user text to record.
@@ -1638,7 +1667,7 @@ Every [user] and [claude i/N] row recorded for the same conversational turn shar
    - **Number and size of injected exchanges**: `pairs` contains only the first `pair_top_n` (3) turn_ids encountered while scanning `results` from the top. **Weak matches (`weak: true`) are skipped in this scan**: their exchanges are never put in `pairs`. Sibling rows are added in order; from the row at which the running total across all exchanges would exceed `pair_max_chars` (3,000 characters), no further rows are added. The number of remaining rows of that exchange goes into `pairs_omitted[turn_id]`, and later exchanges are not included. An exchange whose first row alone exceeds the limit is not put in `pairs`; `pairs_omitted[turn_id]` gets all of its rows (the renderer prints only `### turn_id: <turn_id>` and the omission line for it). Without these limits (all sibling rows of every top exchange), the injected context could exceed 20,000 characters in a single turn.
 
    **Critical implementation rule**: `hybrid_search` returns `{"results", "pairs"}`, but **`results` MUST NOT exclude records that also belong to a pair**. `results` contains all score-ranked hits in full (pair members are kept). `pairs` is a separate supplementary list of siblings grouped by turn_id. Overlap is allowed because the renderer places `## Top matches` first and `## Previous matching Q-A exchanges` second, so Claude reads the highest-confidence answer first regardless of overlap.
-5. **Rendering**: The search-result markdown (`render_memory_context`) puts a **`## Top matches (use these to answer the question)` block FIRST**. Top matches contain all high-scoring records in score order, **including records that also belong to a Q-A pair** (do NOT suppress them from the result list). Q-A pairs follow as a **`## Previous matching Q-A exchanges (supplementary context)`** block placed AFTER Top matches. Overlap between sections is allowed: a record may appear in both Top matches and a Q-A pair — harmless because Claude reads Top matches first.
+5. **Rendering**: The search-result markdown (`render_memory_context`) puts a **`## Top matches (use these to answer the question)` block FIRST**. Top matches contain all high-scoring records in score order, **including records that also belong to a Q-A pair** (do NOT suppress them from the result list). Q-A pairs follow as a **`## Previous matching Q-A exchanges (supplementary context)`** block placed AFTER Top matches. When `pair_dedupe_enabled` is true (the default), a chunk of an exchange that is the same record (the same `id`) as a row printed under Top matches in the same block is printed as one line `_(shown above as [<number>])_` instead of its text (the same text is not injected twice). When it is false, the text is printed as it is.
 
    Output shape:
 
@@ -1652,12 +1681,12 @@ Every [user] and [claude i/N] row recorded for the same conversational turn shar
 
    _If several versions of the same content appear, the one with the newest `saved` time is the current one._
 
-   ## [1] score=0.8123 saved=2026-11-13 10:34 (UTC+0900) claude-code
+   ## [1] score=0.8123 saved=2026-11-13 10:34 (UTC+0900) claude-code turn=<turn_id>
    <content>
 
    ## Possibly related (weak matches — may be unrelated)
 
-   ## [2] score=0.4120 saved=2025-08-02 21:15 (UTC+0900) claude-code
+   ## [2] score=0.4120 saved=2025-08-02 21:15 (UTC+0900) claude-code turn=<turn_id>
    <content>
 
    ## Previous matching Q-A exchanges (supplementary context)
@@ -1670,8 +1699,9 @@ Every [user] and [claude i/N] row recorded for the same conversational turn shar
    - `saved=` converts the UTC value in the DB to **local time** and appends `(UTC±hhmm)` (`_fmt_saved`). For an exchange, `saved=` is the time of its first row. `--show-turn` also builds its `saved=` with `_fmt_saved`.
    - The sentence "if several versions of the same content appear, the one with the newer saved is the current one" is placed at the top of Top matches. Recreating settings makes both the old and new versions appear, so this lets Claude tell which is current.
    - The omission line is printed at the end of each exchange listed in `pairs_omitted`.
-   - **Weak matches**: rows with `weak: true` are printed under `## Possibly related (weak matches — may be unrelated)`, after Top matches and before the Q-A exchanges, in the same `## [n] score=… saved=… <agent_name>` form. Numbering continues from Top matches (`[n]` is unique in the block). The heading is printed only when there is at least one weak match.
+   - **Weak matches**: rows with `weak: true` are printed under `## Possibly related (weak matches — may be unrelated)`, after Top matches and before the Q-A exchanges, in the same `## [n] score=… saved=… <agent_name> turn=<turn_id>` form. `turn=<turn_id>` is printed in every strong and weak heading whose record has a `turn_id` (a record of an old DB without one has no `turn=` part), so a hit can be opened with `--show-turn` or `--recall-thread` even when its supplementary exchange was cut. Numbering continues from Top matches (`[n]` is unique in the block). The heading is printed only when there is at least one weak match.
    - **No top matches but weak matches**: print `_No relevant memories found._` in place of the Top matches block (no `## Top matches` heading and no versions sentence), then the weak-matches heading and rows, numbered from `[1]`. With neither top nor weak matches, the output stays `_No relevant memories found._`.
+   - **No evidence (`"no_evidence": true`, §5 step 6b)**: print `NO_EVIDENCE_NOTE` (`_(No stored record answers this question; the rows below are only related. Do not take a date, number or decision from them as the answer.)_`) on the line after `_No relevant memories found._`, then the weak matches.
 6. **Schema**: `memories.turn_id TEXT` with index `idx_memories_turn_id`. `insert_memory(..., turn_id=None)` is the keyword-only parameter. `get_memories_by_turn_id(conn, turn_id)` is the helper used by retrieval.
 
 > **Note: Background of the rendering order**
@@ -1700,12 +1730,25 @@ After computing scores, `hybrid_search` shapes the results in the following orde
    - Basis for 0.98 (measured with multilingual-e5-base): old vs. new version of the same settings 1.0; settings of the same shape but different content 0.88–0.91; different items within one reply up to 0.95. **Do not compare by the question text alone** ("create settings for X" vs. "create settings for Y" score 0.985).
    - Limitations: exchanges that share only their opening may be treated as versions. A new version that does not rewrite the whole text (the representative chunk unchanged) is not detected.
 4. **Relative cutoff**: discard results whose **`filter_score`** is below `relative_min_score_ratio` (0.6) × the highest `filter_score`. Rows tagged `_version_group` are not dropped (old versions are kept too). Step 3 moves rows between positions while each position keeps its `score`; `filter_score` moves with the position in the same way.
-5. **Collapsing identical content (`_collapse_identical_content`)**: results with exactly the same content are reduced to a single entry at the highest position, whose payload (id, timestamp, turn_id) is taken from the **newest record**.
+5. **Collapsing identical content (`_collapse_identical_content`)**: results with exactly the same content are reduced to a single entry at the highest position. That entry keeps the **ranking values** of its position (`score`, `filter_score`, `cos_sim`, `keyword_relevance`, `_version_group`, `rerank_score`) and takes **every other value** (`id`, `timestamp`, `turn_id`, `rowid`, `session_id`, `agent_name` and so on) from the **newest record** (newer `timestamp`; on a tie, the larger `id`). Why: moving only some values gives a row whose `id` is the newer record while its `session_id` or `agent_name` is the older one's, so the source in the injected block disagrees with the record looked up by `id`.
+   - **5b. Cross-encoder rerank (when `rerank_enabled` is true; the default)**: with 2 or more results, rerank the first `rerank_candidates` (20) rows; the rest follow unchanged.
+     - **Model**: `hotchpotch/japanese-reranker-xsmall-v2` (`sentence_transformers.CrossEncoder(name, max_length=512, device="cpu")`, the name from `rerank_model`). Only the resident server loads it: when `rerank_enabled` is true, the server loads it at start, after the embedding model. When it cannot load, print one line to stderr and do not try again for 60 seconds (the same rule as the embedding model). Scoring is `predict(pairs, batch_size=16)`.
+     - **Score**: for each row, give the model the pair of the query and the row's `content` without its role prefix (`[user] `, `[claude 2/5] `, `[note] ` and so on). The query is used whole up to `rerank_query_chars` (300) characters; a longer one is its first half and its last half joined by ` … ` (`rerank_query_text`). Order by `rerank_alpha × model score + (1 − rerank_alpha) × filter_score ÷ the highest filter_score among them` (`rerank_alpha` 0.6), largest first; ties: newer `(timestamp, id)` first.
+     - **Unchanged**: `score` and `filter_score` of a row are not rewritten. The model score goes into the row's internal value `rerank_score` (not in the `/search` response nor in the injected text).
+     - **Versions**: when the rerank changed the order and `version_order_enabled` is true, run the version ordering of step 3 again (newest versions back on top).
+     - **On failure**: when the model cannot load or scoring raises (stderr `Warning: rerank skipped (...)`; nothing is printed when it cannot load), keep the order. The rows then have no `rerank_score`.
+     - Why: embedding and keyword scores tend to lift records that are only worded like the question. A cross-encoder reads the question and the record together, so the record that answers comes up. In the author's environment (24,413 records, 138 labeled questions) the share of questions with the right record in the top 3 rose from 0.703 to 0.790. Cost: a search takes a few hundred milliseconds longer.
 6. **Per-turn_id cap of 2** (see "Top-K Chunk-Duplication Cap" above) and `search_result_limit`.
-7. **Minimum-results fill with weak matches**: when fewer than `min(min_results, search_result_limit)` results remain after step 6, add the shortfall from the candidates that **this search fetched but steps 1, 2 or 4 dropped**:
+   - **6b. A fact question that no stored record answers (when `evidence_gate_enabled` and `rerank_enabled` are true)**: when the fact asked for is not stored, do not present records that are only on a nearby topic as Top matches (the rows to answer from).
+     - **A question that asks for a fact** (`is_fact_question(query)`): the query, stripped, is 1–120 characters and contains one of: `いつ` (not `いつか`, `いつでも`, `いつも`, `いつまでも`), `誰` or `だれ` (not followed by `か`, `でも`, `も`), `どこ` (not `どこか`, `どこでも`, `どこにも`, `どこも`), `どちら`, `どっち`, `いくら` (not `いくらでも`, `いくらか`), `何` followed by a counter (日・時・曜・番・人・円・回・年・月・件・個・名・分・歳・色・語・階・台・枚・本・社) or a particle (の・を・に・で (not `でも`)・が・は), `なに` (not `なにか`, `なにも`, `なにより`), `なん` followed by a counter (日・時・曜・番・人・円・回・年・月・件・個・名・分・歳), `どの` (not after `な` (`などの`), not `どのよう`), `どれ` followed by `が`, `を`, `に`, `で`, `は`, `です`, `くらい`, `ぐらい`, `?`, `？` or the end of the text, a `は` at the end of the text (optionally followed by `?` or `？`), or the English `who`, `when`, `where`, `which`, `what`, `how much`, `how many`, `how long`, `how old` (on word boundaries, case-insensitive). Keep the regular expression in one place, `_FACT_QUESTION_RE`.
+     - **Judgement** (`_no_evidence`): for a fact question, when even the highest `rerank_score` among the rows after step 6 is below the floor (`evidence_floor(query, cfg)`), there is no evidence. The floor is `evidence_min_rerank` (0.1) when the query has a kana or kanji character (U+3040–30FF, U+31F0–31FF, U+3400–4DBF, U+4E00–9FFF, U+F900–FAFF, U+FF66–FF9F), otherwise `evidence_min_rerank_latin` (0.02). When there is one row and the rerank did not run, score that row here as in step 5b. No judgement when 2 or more rows have no `rerank_score` (the rerank failed) or when scoring raises (stderr `Warning: evidence check skipped (...)`; nothing when the model cannot load).
+     - **With no evidence**: make the first `min(min_results, search_result_limit)` rows weak matches (`_weak`) and drop the other rows; no record is deleted. The fill of step 7 counts those rows first. No exchange is shown (step 8 does not pick from weak rows). Put `"no_evidence": true` in the result.
+     - **Unchanged**: when the query is not a fact question, when any row reaches the floor, or when the rerank is not used, step 6 stands as it is.
+     - Why: the rerank model was trained on question–answer pairs, so for conversational messages (requests, impressions) it scores even the right record low; cutting every query by the score drops the right answers of conversational questions from the top. For fact questions, the rows of a question without an answer score low and an answering row scores high. For a question with neither kana nor kanji (English), the model scores even the right record lower, so the floor is separate.
+7. **Minimum-results fill with weak matches**: when fewer than `min(min_results, search_result_limit)` results remain after step 6 (including 6b; the rows 6b made weak are counted), add the shortfall from the candidates that **this search fetched but steps 1, 2 or 4 dropped**:
    - Weak candidates are: vector candidates dropped by `vector_min_cos` in step 1, **with their actual `cos_sim`** (not the `0.0` they get as FTS-only hits), and results dropped by `min_score` (step 2) or the relative cutoff (step 4). A record dropped in step 1 that also hit FTS is one candidate with its actual `cos_sim` and its `keyword_relevance`. Candidates whose `filter_score` is below `1e-6` (no similarity and no keyword signal; the L2 → cos conversion of float32 vectors leaves about `1e-7` for orthogonal vectors, so do not compare with exactly `0`) are never added. The `since` / `until` range applies as for normal results (weak candidates come from the same filtered search).
    - Take them in **descending `filter_score` plus the related-term bonus below** (a candidate without a bonus uses `filter_score` alone; ties: newer `(timestamp, id)` first). `score` is computed with the same formula as for normal results and is the `score=` shown, but it does not decide the order of weak matches. The bonus only orders the candidates: it is not added to `filter_score` or `score`, and the `1e-6` floor is checked on `filter_score` without it.
-   - **Related-term bonus** (`weak_related_bonus`, default `0.025`; `0` disables it): among the first 3 results after step 6, take the rows that have a `turn_id`, only the first row per `turn_id` (the seed rows). With fewer than 2 seed exchanges there is no bonus. Turn each row's content into a set of terms by passing it through `fts_index_text`, lower-casing it and splitting it with the rules of the question's bigram terms (the terms of `build_bigram_query`). A term that occurs in 2 or more seed exchanges and is not among the lower-cased bigram terms of the question is a **related term**. Over the N rows made of the results after step 6 and the weak candidates that can be added (`filter_score` at least `1e-6`, not already a result), find the related terms each row holds; with df the number of rows holding a term, only terms with df ≤ N / 4 get IDF = log(1 + (N − df + 0.5) / (df + 0.5)). The bonus of a weak candidate is `weak_related_bonus` × the sum of the 2 highest IDFs of the related terms it holds. Only rows this search already fetched are used: no extra SQL, no model call. The results of step 6 and their order do not change. Why: when a fact was told over several exchanges (multi-session conversations), the exchange with the answer often lacks the question's words and falls below the floors; rare words that distinct top exchanges share point to the other exchanges of the same story.
+   - **Related-term bonus** (`weak_related_bonus`, default `0.025`; `0` disables it): among the first 3 results after step 6 (including the rows 6b made weak), take the rows that have a `turn_id`, only the first row per `turn_id` (the seed rows). With fewer than 2 seed exchanges there is no bonus. Turn each row's content into a set of terms by passing it through `fts_index_text`, lower-casing it and splitting it with the rules of the question's bigram terms (the terms of `build_bigram_query`). A term that occurs in 2 or more seed exchanges and is not among the lower-cased bigram terms of the question is a **related term**. Over the N rows made of the results after step 6 and the weak candidates that can be added (`filter_score` at least `1e-6`, not already a result), find the related terms each row holds; with df the number of rows holding a term, only terms with df ≤ N / 4 get IDF = log(1 + (N − df + 0.5) / (df + 0.5)). The bonus of a weak candidate is `weak_related_bonus` × the sum of the 2 highest IDFs of the related terms it holds. Only rows this search already fetched are used: no extra SQL, no model call. The results of step 6 and their order do not change. Why: when a fact was told over several exchanges (multi-session conversations), the exchange with the answer often lacks the question's words and falls below the floors; rare words that distinct top exchanges share point to the other exchanges of the same story.
    - Apply step 5 (identical content) and step 6 (at most 2 rows per `turn_id`) to the added rows **together with the rows already in the results**: a weak candidate whose content equals a result row, or whose `turn_id` already has 2 rows in the results, is skipped and the next candidate is tried.
    - Stop when the total reaches `min(min_results, search_result_limit)` or the candidates run out. Mark every added row `_weak` (`"weak": true` in `/search`, §4.5). Weak rows always come after every normal row.
    - `min_results: 0` disables this step. An empty query has no candidates, so it returns nothing.
@@ -1789,7 +1832,8 @@ After implementation is complete, autonomously resolve the following tests and r
     - Pass a Stop-hook JSON whose `last_assistant_message` is a 2-character string to `--save-claude-turn` and confirm the **`[claude]` record IS saved**. (There is no `len(text) >= 3` filter. `--hook-submit` saves its prompt as `[user]`, so a `[claude]` record is checked through the Stop path.)
     - Pass a 5-character string with `[user]` prefix via `--hook-submit` and confirm the **record IS saved**. (There is no `len(text) >= 10` filter.)
     - Pass a routine response (e.g., `ok`, `yes`, `thanks`) as `[user]` and confirm the **record IS saved**. (There is no `_SKIP_PATTERNS` filter.)
-    - Verify that an `audit.log` entry is written for every hook invocation, independent of whether the buffer write succeeds (the hook modules write this record, so check it through the `n3mc-hook` / `n3mc-stop-hook` entry points; calling `--hook-submit` directly does not write it).
+    - Send a save refusal and a prompt with a synthetic credential through the `n3mc-hook` entry point and confirm that **no audit line, no search and no record** results, that the reply of that turn is not saved, and that the next prompt does not complete it.
+    - Verify that an `audit.log` entry is written for every hook invocation (except the excluded turns above), independent of whether the buffer write succeeds (the hook modules write this record, so check it through the `n3mc-hook` / `n3mc-stop-hook` entry points; calling `--hook-submit` directly does not write it).
     - Save a long, uniformly formatted reply (e.g. a settings text with 12 items, about 2,000 characters, split into 400-character chunks) as one exchange and confirm that **all chunks remain in the DB**. Then save an almost identical settings text (only some values changed) as a separate exchange and confirm that **none of the first exchange's chunks are lost and all chunks of the second remain** (there is no similarity-based deduplication).
 
 10. **Fully Automatic Saving Test**: Verify that hooks save all conversations automatically without Claude's manual intervention.
@@ -1825,12 +1869,14 @@ n3mc-free/
     ├── test_hooks_encoding.py # Regression tests for surrogate stripping and UTF-8
     ├── test_regressions.py  # Layer 5: Regression tests (no model needed)
     ├── test_search_port.py # Layer 5: Japanese FTS grams, bigram index, skipped system inputs, reply re-rank
+    ├── test_rerank.py       # Layer 5: rerank, no-evidence judgement, no chunk twice, values of a collapsed row (no model needed)
     ├── test_chunk_and_hook_paths.py      # Layer 5: chunk length bound, Windows hook paths (no model needed)
     └── test_index_meta.py             # Layer 5: meta table, model mismatch notice, --reembed (no model needed)
 ```
 
 **Protect real data (mandatory)**: Put an autouse fixture in `conftest.py` that points `HOME_DIR`, `MEMORY_DIR`, `DB_PATH`, `PID_FILE`, `AUDIT_LOG`, `NOTICES_FILE`, `CONFIG_FILE`, `TURN_ID_FILE`, `SERVER_LOG` and the server-start marker of the `n3memory` module — **and the `AUDIT_LOG` of the hook modules** (`n3mc_hook`, `n3mc_stop_hook`) — to a temporary folder, point the user's `~/.claude/settings.json` used by `--init` to a temporary file (e.g. by setting `HOME` / `USERPROFILE` for the test), and replaces `_request_shutdown` and the HTTP senders (`_post`, `_get`) with fakes that never reach a real server. Tests must never write to `notices.json` or `audit.log` in the real `~/.n3mc`, nor send `/shutdown` to the real server (18520).
  **Replacing HOME also moves the Hugging Face cache, so `TestEmbedding` and the like would download the embedding model (about 1.1 GB) again into a temporary folder for every test.** Pin `HF_HOME` in the fixture to the real cache from before the replacement (the value of `HF_HOME` if it is set, otherwise `~/.cache/huggingface`).
+ **Do not let tests load the rerank model**: in the same fixture replace `processor.get_reranker` with a fake that raises `RuntimeError("rerank model unavailable")` (and reset `_reranker` and `_rerank_failed_at` to `None`); only the tests of the rerank put in their own fake model (one with `predict(pairs, batch_size=16)`). Otherwise step 5b of §5 loads the real model (about 150 MB) in every test and the model changes the order of the results.
 
 Standard fixture import style:
 
@@ -1949,12 +1995,31 @@ Embeddings are replaced with deterministic fake vectors built from `zlib.crc32` 
 | `TestReplyRerank` | The reply re-rank is off by default, moves the exchange with the closer reply up when on, and returns its input on a DB error |
 | `TestRolePrefixNotIndexed` | Rows `[claude] …` and `[user] …` do not match the questions `claude` / `user` in either FTS table, and a row containing `[code omitted]` does not match the question `code`; a `[claude]` in the middle of the text does match |
 
+### Layer 5: `test_rerank.py` (no model needed)
+
+Uses a fake rerank model (`predict` returns a score set per text).
+
+| Test | What it checks |
+|---|---|
+| Rerank | The row with the higher model score comes up; the model gets the text without its role prefix; `score` is unchanged and `rerank_score` holds the model score; `rerank_alpha` 0 keeps the original order; an exception in scoring returns the rows unchanged and prints `rerank skipped` to stderr; nothing is printed when the model cannot load; a long query uses its first and last halves; in `hybrid_search` the rerank reorders when on and keeps the original order with `rerank_enabled: false` |
+| Settings | The defaults (`rerank_enabled` true, `evidence_gate_enabled` true, `evidence_min_rerank` 0.1, `evidence_min_rerank_latin` 0.02, `pair_dedupe_enabled` true); out-of-range `rerank_alpha`, `rerank_candidates`, `evidence_min_rerank` and a string `rerank_enabled` are not accepted |
+| Fact questions | Questions with `いつ`, `誰`, a final `は`, `いくら`, `when`, `how many`, `どれが`, `何日` match; `いつか`, `どこか`, `何か`, `何度`, `などの`, a request, an empty query and one of 121 characters or more do not; the floor is 0.1 with kana or kanji (half-width katakana included) and 0.02 without |
+| No evidence | For a fact question whose rows all score below the floor, every row becomes weak, `"no_evidence": true`, `pairs` is empty, and the rendering has `NO_EVIDENCE_NOTE` and no `## Top matches`; one row at or above the floor keeps the Top matches; no judgement with `evidence_gate_enabled: false`, `rerank_enabled: false`, a query that is not a fact question, or an exception in scoring; a single row is scored once by the judgement |
+| No chunk twice | With `dedupe_pairs=True` a chunk of a record shown under Top matches becomes `_(shown above as [1])_` in the exchange and other chunks keep their text; with `False` the text appears twice |
+| Collapsing identical content | The kept row's `id`, `turn_id`, `session_id`, `agent_name`, `rowid` are the newest record's; `score`, `filter_score`, `cos_sim`, `keyword_relevance` are those of the upper position |
+
 ### Layer 5: `test_index_meta.py` (no model needed)
 
 | Test Class | Tests |
 |---|---|
 | `TestMetaTable` | `init_db` creates `meta`; `/repair` writes `fts_punct_cleaned` / `fts_bigram` / `embed_model` / `embed_dim`; a restored older database (no `meta` keys) next to v1.7.0 marker files gets its bigram index filled; `embed_model` comes from `vec_model.txt` only when vectors exist; a mismatch emits `embed_model_mismatch` and a match clears it |
 | `TestReembed` | With `memories_vec` recreated as `float[384]` and the three `meta` rows deleted, `--reembed` with a 384-dimensional stand-in model succeeds, the vector count equals the record count and `embed_dim` is 384; a model whose dimension really differs changes nothing and exits 1; `--reembed` replaces every vector with the configured model's, writes `embed_model` and clears the notice; it resumes from `reembed_cursor` |
+| `TestRecallThreadSession` | Turns of sessions A and B saved alternately (`a1, b1, a2, b2, a3`): `--recall-thread a2 --before 1 --after 1` returns only `a1, a2, a3` in `rowid` order; an origin without `session_id` returns only itself; `--before 0 --after 0` returns the origin only; with the SQLite variable limit lowered to 8, a 12-turn session is returned whole; the TSV and JSONL columns are unchanged |
+| `TestExclusion` | Synthetic data only: Japanese and English save refusals (curly apostrophe, Unicode line separators) and credentials (quoted JSON keys, backtick values, nested event values, a secret only in the reply) drop the prompt, the reply of the same turn and the completion of the previous reply (also from `transcript_path`) before the audit, the search and the DB; the notice carries no body; environment-variable references, `xxxxxx`, `API key: …読みます`, a request to implement saving and short texts such as `ok` are saved |
+| `TestIterationMarkCjk` | A DB marked rules `"2"` is rebuilt by `/repair` so that the bigram index finds `佐々木` and `時々`; a second run changes nothing and the content and ids are unchanged |
+| `TestBigramRepair` | A record missing only from `memories_fts_bi` is repaired; the old-row bigram fill obeys `max_records` and finishes after several calls |
+| `TestModelSnapshot` | With the name load failing and a complete local snapshot, `_load_model` loads the snapshot path; without a snapshot the original error is raised |
+| `TestHitTurnId` | Strong and weak headings show `turn=<turn_id>`; a record without a `turn_id` shows none |
 | `TestFtsTextRules` | On a DB without `fts_text_rules`, `/repair` rebuilds old FTS rows that hold prefixed text with the text of `fts_index_text` and writes `fts_text_rules` (a second run changes nothing); calls with `max_records` continue from `fts_text_cursor` |
 
 ### Layer 5: `test_chunk_and_hook_paths.py` (no model needed)
@@ -2079,8 +2144,9 @@ Once all 3 are done, proceed to Phase 3.
 > - A restarted Claude Code also loads the hooks registered during setup, so the review sees the memory working as a user will.
 > - In the new session the hooks may recall parts of the implementation conversation; that is expected. Base the review on the code, this specification and the results of commands actually run.
 
-In the new session, set the model to **Opus** and paste the following:
+In the new session, set the model to **Opus** and paste ① below.
 
+①
 ```
 Please review N3MemoryCore.
 Please make any necessary corrections.
@@ -2089,13 +2155,23 @@ How many points out of 10 does N3MemoryCore score as a memory system and RAG?
 Please generate a scorecard with separate scores for the memory system and RAG.
 ```
 
+When ① is done, paste ② in the same session.
+
+②
+```
+In N3MemoryCore, reduce the cases where, when the fact asked about is not stored, records that are only related are presented as the basis for the answer.
+CPU only. Keep the existing CLI and hooks compatible, and keep the rate at which the right record is in the top 3.
+The method is up to you. Show the number of wrongly presented answers, the top-3 results and the search time before and after the change.
+```
+
 Opus will actually execute commands and generate a scorecard with two axes: **Memory System** (save, persistence, deduplication) and **RAG** (search accuracy, ranking, noise resilience).
 
 > **Note**: The memory system side should score well, but the RAG side is a basic implementation. **The RAG score is unlikely to exceed 7** because the following are not yet implemented:
 > - Language-specific tokenization (e.g., MeCab / SudachiPy for Japanese)
 > - Language-optimized embedding model (e.g., multilingual-e5-large)
 > - Advanced chunking strategy (language- and structure-aware splitting)
-> - Reranking (Cross-Encoder, Cohere Rerank, LLM, etc. for re-ordering search results)
+>
+> Re-ordering of search results is limited to a small cross-encoder that runs on the CPU (§5 step 5b); no larger model or LLM re-ranking is included.
 >
 > Lenient scoring hides improvement opportunities — evaluate strictly. **Regardless of the score, have Opus specifically identify what is missing and always consult on improvements.**
 

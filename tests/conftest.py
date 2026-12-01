@@ -13,7 +13,7 @@ import pytest
 from n3memorycore.core.database import get_connection, init_db
 from n3memorycore.core.processor import get_model  # noqa: F401  (standard import of the suite)
 from n3memorycore.core import database, processor
-from n3memorycore import n3memory, n3mc_hook, n3mc_stop_hook
+from n3memorycore import n3memory, n3mc_hook, n3mc_stop_hook, exclusion
 
 # The real HTTP helpers, kept before the autouse fixture replaces them (for tests with local fake servers).
 REAL_HTTP = {"_get": n3memory._get, "_post": n3memory._post, "_request_shutdown": n3memory._request_shutdown}
@@ -102,6 +102,10 @@ def _no_model(name):
     raise RuntimeError("the embedding model is not loaded in this test")
 
 
+def _no_reranker():
+    raise RuntimeError("rerank model unavailable")
+
+
 @pytest.fixture(autouse=True)
 def isolate(tmp_path, monkeypatch):
     home = tmp_path / "home"
@@ -123,6 +127,8 @@ def isolate(tmp_path, monkeypatch):
         "SERVER_START_FAILED": j("server_start_failed"),
     }.items():
         monkeypatch.setattr(n3memory, attr, value)
+    monkeypatch.setattr(exclusion, "MEMORY_DIR", str(mem))
+    monkeypatch.setattr(exclusion, "TURN_ID_FILE", j("turn_id.txt"))
     monkeypatch.setattr(n3mc_hook, "AUDIT_LOG", j("audit.log"))
     monkeypatch.setattr(n3mc_stop_hook, "AUDIT_LOG", j("audit.log"))
     monkeypatch.setattr(n3memory, "_request_shutdown", lambda port=None: False)
@@ -140,6 +146,9 @@ def isolate(tmp_path, monkeypatch):
     monkeypatch.setattr(processor, "_model_failed_at", None)
     monkeypatch.setattr(processor, "_configured_model", MODEL_NAME)
     monkeypatch.setattr(processor, "_load_model", _no_model)
+    monkeypatch.setattr(processor, "_reranker", None)
+    monkeypatch.setattr(processor, "_rerank_failed_at", None)
+    monkeypatch.setattr(processor, "get_reranker", _no_reranker)   # the rerank keeps the order unless a test sets one
     (data / "config.json").write_text(json.dumps({"server_port": TEST_PORT}), encoding="utf-8")
     yield {"home": home, "data": data, "mem": mem, "tmp": tmp_path}
 

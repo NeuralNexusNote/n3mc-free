@@ -349,6 +349,8 @@ This code also turns on search settings that are **not in the specification**. T
 
 To get the specification's search, write `vector_min_cos` 0.85, `fts_stopwords` false and 0 for the other settings. A `config.json` written by an older version keeps its own `vector_min_cos`.
 
+The specification includes the CPU cross-encoder rerank (`rerank_enabled`), the judgement that keeps rows out of Top matches for a fact question no stored record answers (`evidence_gate_enabled`), and the setting that does not inject the same text twice (`pair_dedupe_enabled`). The rerank model is a download of about 150 MB the first time the server starts.
+
 ### Backup and restore
 
 To migrate memories to another environment or keep a safe backup, save these 2 files
@@ -426,7 +428,7 @@ agent_name  (a display label, outside the hierarchy: "claude-code" for the hooks
 N3MemoryCore is built from a specification, so extending it is as simple as asking Claude Code.
 
 - **MCP server** — Expose N3MC as an MCP server so other AI tools can access the memory
-- **PostgreSQL migration** — Move from SQLite to PostgreSQL + pgvector (a ready-made edition for a team in one organization is N3MC Pro on PostgreSQL, `n3mc-pro-postgres`)
+- **PostgreSQL migration** — Move from SQLite to PostgreSQL + pgvector (a ready-made edition for a team in one organization is N3MC Pro on PostgreSQL, `n3mc-pro-pg-team`)
 - **Custom search logic** — Tune bias coefficients and ranking formulas
 - **Alternative embedding models** — Swap in a different model to suit your use case
 - **Keyword-search tokenizer** — The default keyword index (FTS5 `trigram`, plus a 2-character index for Japanese, Chinese and Korean) was chosen because it works both for languages written without spaces and for languages like English (the PyPI package is used in every country). Adapt the final tokenizer to your own language and environment (e.g. `porter unicode61` to fold English word forms, or a morphological analyzer for higher Japanese precision). Claude Code can do it for you, including the start-up check that otherwise rebuilds the index as `trigram`, and rebuilding the existing DB's FTS index
