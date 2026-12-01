@@ -37,18 +37,21 @@ HOOK_NAME = "UserPromptSubmit"
 RAW_MAX = 4096
 
 
-def _excluded(raw):
-    """A prompt with a save refusal or a credential: no audit line (the raw text is not recorded)."""
+def _audit_raw(raw):
+    """The text for audit.log, by the same rule as --hook-submit (exclusion.py): None when the turn is
+    dropped (a save refusal or a credential in the event: the raw text is not recorded); the event
+    without its previous reply when that reply must not be kept; else the raw input as it is."""
     try:
         payload = json.loads(raw)
     except ValueError:
-        return False
+        return raw
     if not isinstance(payload, dict):
-        return False
-    prompt = payload.get("prompt", payload.get("message"))
-    if isinstance(prompt, str) and exclusion.prompt_excluded(prompt):
-        return True
-    return exclusion.payload_has_secrets(payload)
+        return raw
+    if exclusion.current_event_excluded(payload):
+        return None
+    if exclusion.prev_reply_excluded(payload):
+        return json.dumps(exclusion.without_prev_reply(payload), ensure_ascii=False)
+    return raw
 
 
 def _write_audit(raw):
@@ -80,8 +83,9 @@ def _run(flag, raw):
 
 def main():
     raw = sys.stdin.read()
-    if not _excluded(raw):
-        _write_audit(raw)
+    audit = _audit_raw(raw)
+    if audit is not None:
+        _write_audit(audit)
     return _run("--hook-submit", raw)
 
 

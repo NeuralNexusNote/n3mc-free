@@ -1431,6 +1431,52 @@ class TestDbCorrupt:
                 assert f.read() == before[suf]
         assert not [p for p in os.listdir(n3memory.MEMORY_DIR) if p.endswith(".tmp")]
 
+    @pytest.mark.parametrize("suf", ["-wal", "-shm"])
+    def test_sidecar_move_failure_keeps_hold_and_retries(self, monkeypatch, suf):
+        self._garbage()
+        with open(n3memory.DB_PATH + suf, "rb") as f:
+            original = f.read()
+        real_replace = os.replace
+        failing = {"on": True}
+
+        def replace(src, dst):
+            if failing["on"] and re.search(r"\.corrupt-\d{14}(-\d+)?\.bak" + re.escape(suf) + "$", str(dst)):
+                raise PermissionError(13, "injected", str(dst))
+            return real_replace(src, dst)
+
+        monkeypatch.setattr(n3memory.os, "replace", replace)
+        with pytest.raises(n3memory.QuarantineIncomplete):
+            n3memory._connect_checked("quick_check")
+        backups = self._backups()
+        assert len(backups) == 1
+        backup = os.path.join(n3memory.MEMORY_DIR, backups[0])
+        assert not os.path.exists(backup + suf)
+        # the old sidecar is kept (live name or hold) and no new DB was opened over it
+        kept = [p for p in (n3memory.DB_PATH + suf, n3memory.DB_PATH + suf + ".n3mc-hold") if os.path.exists(p)]
+        assert kept
+        with open(kept[0], "rb") as f:
+            held = f.read()
+        if suf == "-wal":  # SQLite rewrites the -shm (an index) through the hard link; the WAL is data
+            assert held == original
+        assert not os.path.exists(n3memory.DB_PATH)
+        msg = _notices()["db_quarantine_incomplete"]["message"]
+        assert backup in msg and (backup + suf) in msg
+        assert "db_corrupt" not in _notices()
+        # a direct save in this state fails and still does not create the DB
+        assert n3memory._buffer_direct("while pending", n3memory._load_config()) == "error"
+        assert not os.path.exists(n3memory.DB_PATH)
+        # the cause is gone: the next opening finishes the same backup and goes on
+        failing["on"] = False
+        n3memory._connect_checked(None).close()
+        assert self._backups() == backups
+        with open(backup + suf, "rb") as f:
+            assert f.read() == held
+        other = "-shm" if suf == "-wal" else "-wal"
+        assert os.path.exists(backup + other)
+        assert not [p for p in os.listdir(n3memory.MEMORY_DIR) if p.endswith(".n3mc-hold")]
+        assert "db_quarantine_incomplete" not in _notices() and "db_corrupt" in _notices()
+        assert n3memory._buffer_direct("after retry", n3memory._load_config()) == "ok"
+
     def test_quick_check_once_per_process(self, monkeypatch, cfg):
         seen = []
         real = n3memory._connect_checked
