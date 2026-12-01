@@ -1355,6 +1355,128 @@ class TestDbCorrupt:
         assert "db_corrupt" in _notices()
         assert not [p for p in os.listdir(n3memory.MEMORY_DIR) if p.endswith(".n3mc-hold")]
 
+    def _sidecars(self):
+        for suf in ("-wal", "-shm"):
+            with open(n3memory.DB_PATH + suf, "wb") as f:
+                f.write(b"live" + suf.encode() * 100)
+
+    def test_existing_hold_left_unchanged(self, monkeypatch):
+        self._sidecars()
+        before = {}
+        for suf in ("-wal", "-shm"):
+            side = n3memory.DB_PATH + suf
+            os.link(side, side + ".n3mc-hold")
+            with open(side, "rb") as f:
+                before[suf] = f.read()
+        writes = []
+        real_replace = os.replace
+        monkeypatch.setattr(n3memory.os, "replace", lambda s, d: writes.append(d) or real_replace(s, d))
+        monkeypatch.setattr(n3memory.os, "link", lambda *a: (_ for _ in ()).throw(OSError("no links")))
+        holds = n3memory._make_holds()
+        assert len(holds) == 2 and not writes
+        for suf in ("-wal", "-shm"):
+            side = n3memory.DB_PATH + suf
+            assert os.path.samefile(side, side + ".n3mc-hold")
+            with open(side, "rb") as f:
+                assert f.read() == before[suf]
+
+    def test_copy_hold_through_temp_name(self, monkeypatch):
+        self._sidecars()
+        monkeypatch.setattr(n3memory.os, "link", lambda *a: (_ for _ in ()).throw(OSError("no links")))
+        # The copy must not go through shutil.copy2 (on Windows it blocks other connections
+        # from opening the live -shm for writing).
+        monkeypatch.setattr(n3memory.shutil, "copy2", lambda *a, **k: (_ for _ in ()).throw(AssertionError("copy2 used")))
+        moves = []
+        real_replace = os.replace
+        monkeypatch.setattr(n3memory.os, "replace", lambda s, d: moves.append((s, d)) or real_replace(s, d))
+        holds = n3memory._make_holds()
+        assert len(holds) == 2
+        assert len(moves) == 2
+        for src, dst in moves:
+            assert dst.endswith(".n3mc-hold") and src.endswith(".tmp") and src != dst
+            assert os.path.dirname(os.path.abspath(src)) == os.path.dirname(os.path.abspath(dst))
+        assert sorted(d for _, d in moves) == sorted(n3memory.DB_PATH + suf + ".n3mc-hold" for suf in ("-wal", "-shm"))
+        for suf in ("-wal", "-shm"):
+            side = n3memory.DB_PATH + suf
+            assert not os.path.samefile(side, side + ".n3mc-hold")
+            with open(side, "rb") as a, open(side + ".n3mc-hold", "rb") as b:
+                assert a.read() == b.read()
+        assert not [p for p in os.listdir(n3memory.MEMORY_DIR) if p.endswith(".tmp")]
+        n3memory._drop_holds()
+        assert not [p for p in os.listdir(n3memory.MEMORY_DIR) if p.endswith(".n3mc-hold")]
+
+    def test_hold_made_at_same_moment_kept_as_link(self, monkeypatch):
+        # Another opening links the hold between our exists() check and our os.link().
+        self._sidecars()
+        before = {}
+        for suf in ("-wal", "-shm"):
+            with open(n3memory.DB_PATH + suf, "rb") as f:
+                before[suf] = f.read()
+        real_link = os.link
+
+        def link_then_exists(src, dst):
+            real_link(src, dst)
+            raise FileExistsError(dst)
+
+        monkeypatch.setattr(n3memory.os, "link", link_then_exists)
+        moves = []
+        real_replace = os.replace
+        monkeypatch.setattr(n3memory.os, "replace", lambda s, d: moves.append(d) or real_replace(s, d))
+        holds = n3memory._make_holds()
+        assert len(holds) == 2 and not moves
+        for suf in ("-wal", "-shm"):
+            side = n3memory.DB_PATH + suf
+            assert os.path.samefile(side, side + ".n3mc-hold")
+            with open(side, "rb") as f:
+                assert f.read() == before[suf]
+        assert not [p for p in os.listdir(n3memory.MEMORY_DIR) if p.endswith(".tmp")]
+
+    @pytest.mark.parametrize("suf", ["-wal", "-shm"])
+    def test_sidecar_move_failure_keeps_hold_and_retries(self, monkeypatch, suf):
+        self._garbage()
+        with open(n3memory.DB_PATH + suf, "rb") as f:
+            original = f.read()
+        real_replace = os.replace
+        failing = {"on": True}
+
+        def replace(src, dst):
+            if failing["on"] and re.search(r"\.corrupt-\d{14}(-\d+)?\.bak" + re.escape(suf) + "$", str(dst)):
+                raise PermissionError(13, "injected", str(dst))
+            return real_replace(src, dst)
+
+        monkeypatch.setattr(n3memory.os, "replace", replace)
+        with pytest.raises(n3memory.QuarantineIncomplete):
+            n3memory._connect_checked("quick_check")
+        backups = self._backups()
+        assert len(backups) == 1
+        backup = os.path.join(n3memory.MEMORY_DIR, backups[0])
+        assert not os.path.exists(backup + suf)
+        # the old sidecar is kept (live name or hold) and no new DB was opened over it
+        kept = [p for p in (n3memory.DB_PATH + suf, n3memory.DB_PATH + suf + ".n3mc-hold") if os.path.exists(p)]
+        assert kept
+        with open(kept[0], "rb") as f:
+            held = f.read()
+        if suf == "-wal":  # SQLite rewrites the -shm (an index) through the hard link; the WAL is data
+            assert held == original
+        assert not os.path.exists(n3memory.DB_PATH)
+        msg = _notices()["db_quarantine_incomplete"]["message"]
+        assert backup in msg and (backup + suf) in msg
+        assert "db_corrupt" not in _notices()
+        # a direct save in this state fails and still does not create the DB
+        assert n3memory._buffer_direct("while pending", n3memory._load_config()) == "error"
+        assert not os.path.exists(n3memory.DB_PATH)
+        # the cause is gone: the next opening finishes the same backup and goes on
+        failing["on"] = False
+        n3memory._connect_checked(None).close()
+        assert self._backups() == backups
+        with open(backup + suf, "rb") as f:
+            assert f.read() == held
+        other = "-shm" if suf == "-wal" else "-wal"
+        assert os.path.exists(backup + other)
+        assert not [p for p in os.listdir(n3memory.MEMORY_DIR) if p.endswith(".n3mc-hold")]
+        assert "db_quarantine_incomplete" not in _notices() and "db_corrupt" in _notices()
+        assert n3memory._buffer_direct("after retry", n3memory._load_config()) == "ok"
+
     def test_quick_check_once_per_process(self, monkeypatch, cfg):
         seen = []
         real = n3memory._connect_checked

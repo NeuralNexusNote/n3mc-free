@@ -4,12 +4,23 @@ Imports only the standard library and paths, so the hook entry modules can use i
 heavy is loaded.
 """
 import hashlib
+import json
 import os
 import re
+import uuid
 
 from .paths import MEMORY_DIR, TURN_ID_FILE
 
 EXCLUDED_NOTICE = "This turn was excluded from memory (a save refusal or a credential was detected)."
+NOT_RECORDED_NOTICE = ("The exclusion of this turn could not be recorded (the data folder could not be written), "
+                       "so its reply may still be saved. Check that the N3MC data folder is writable.")
+# The turn_id of an excluded turn starts with this, so the turn_id file alone tells every later
+# process that the turn is excluded (the skip_ marker file is the second record of the same fact).
+EXCLUDED_TURN_PREFIX = "skip-"
+# Input the user did not type (§4.5 "Skip system inputs").
+SYSTEM_PROMPT_PREFIXES = ("<task-notification>", "<agent-message from=", "<system-reminder>")
+# Keys of a UserPromptSubmit event that carry the previous turn's reply, not the current turn.
+PREV_REPLY_KEYS = ("last_assistant_message",)
 
 _JA_REQUEST_END = r"(?=[。！!？?、,\s]*$|[。！!？?\r\n\u0085  ])"
 _NO_SAVE = re.compile(
@@ -76,17 +87,27 @@ def marker_path(session_id, turn_id):
     return os.path.join(MEMORY_DIR, f"skip_{key}")
 
 
+def new_excluded_turn_id():
+    return EXCLUDED_TURN_PREFIX + str(uuid.uuid4())
+
+
 def is_marked(session_id, turn_id):
-    return bool(turn_id) and os.path.exists(marker_path(session_id, turn_id))
+    """The turn is excluded: its turn_id says so, or its skip_ marker exists. Without a turn_id the
+    marker of the empty turn_id is checked (written only when the turn_id file could not be)."""
+    if turn_id and str(turn_id).startswith(EXCLUDED_TURN_PREFIX):
+        return True
+    return os.path.exists(marker_path(session_id, turn_id or ""))
 
 
 def mark(session_id, turn_id):
+    """Create the skip_ marker. Returns False when it could not be written."""
     try:
         os.makedirs(MEMORY_DIR, exist_ok=True)
-        with open(marker_path(session_id, turn_id), "a", encoding="utf-8"):
+        with open(marker_path(session_id, turn_id or ""), "a", encoding="utf-8"):
             pass
+        return True
     except OSError:
-        pass
+        return False
 
 
 def turn_id_file(session_id):
@@ -110,3 +131,101 @@ def read_turn_id(session_id):
 def prompt_excluded(prompt_text):
     """A user prompt that must be dropped whole: an explicit save refusal or a credential."""
     return is_save_refusal(prompt_text) or has_secrets(prompt_text)
+
+
+# --- the user's text of an event, the same way for the entry point and for --hook-submit -------------
+
+def strip_images(payload):
+    """The text of a message: a string as it is; of a multimodal array, the `text` of its text parts
+    (and plain-string parts) joined with a newline; anything else gives ""."""
+    if payload is None:
+        return ""
+    if isinstance(payload, str):
+        return payload
+    if isinstance(payload, list):
+        parts = []
+        for p in payload:
+            if isinstance(p, str):
+                parts.append(p)
+            elif isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str):
+                parts.append(p["text"])
+        return "\n".join(parts)
+    return ""
+
+
+def extract_text(prompt):
+    """The text of a prompt; a string is a multimodal array only when it parses as a non-empty JSON
+    array of objects that all have a string `type`."""
+    if prompt is None:
+        return ""
+    if isinstance(prompt, list):
+        return strip_images(prompt)
+    if not isinstance(prompt, str):
+        return ""
+    s = prompt.strip()
+    if s.startswith("["):
+        try:
+            arr = json.loads(s)
+        except ValueError:
+            return prompt
+        if (isinstance(arr, list) and arr
+                and all(isinstance(x, dict) and isinstance(x.get("type"), str) for x in arr)):
+            return strip_images(arr)
+    return prompt
+
+
+def user_prompt_text(text):
+    """The user's own text, or None for a system input to skip (leading <system-reminder> blocks removed)."""
+    if text is None:
+        return None
+    s = text.strip()
+    if s.startswith("<system-reminder>"):
+        while s.startswith("<system-reminder>"):
+            end = s.find("</system-reminder>")
+            if end < 0:
+                return None
+            s = s[end + len("</system-reminder>"):].lstrip()
+        rest = s.strip()
+        if not rest or rest.startswith(SYSTEM_PROMPT_PREFIXES):
+            return None
+        return rest
+    if s.startswith(SYSTEM_PROMPT_PREFIXES):
+        return None
+    return text
+
+
+def event_prompt(payload):
+    prompt = payload.get("prompt")
+    return payload.get("message") if prompt is None else prompt
+
+
+def event_text(payload):
+    """The user's text of a UserPromptSubmit event as --hook-submit saves and searches it (None: a system input)."""
+    raw_text = extract_text(event_prompt(payload))
+    return user_prompt_text(raw_text) if raw_text.strip() else raw_text
+
+
+_UNSET = object()
+
+
+def current_event_excluded(payload, text=_UNSET):
+    """The current turn of a UserPromptSubmit event must be dropped whole: the user's text is a save
+    refusal or holds a credential, or another string of the event (not the previous reply it may
+    carry, see prev_reply_excluded) holds a credential."""
+    if text is _UNSET:
+        text = event_text(payload)
+    if text is not None and prompt_excluded(text):
+        return True
+    return payload_has_secrets({k: v for k, v in payload.items() if k not in PREV_REPLY_KEYS})
+
+
+def prev_reply_excluded(payload):
+    """The previous reply carried by the event must not be kept: its turn was excluded, or it holds a credential."""
+    if all(payload.get(k) is None for k in PREV_REPLY_KEYS):
+        return False
+    sid = payload.get("session_id") or None
+    return is_marked(sid, read_turn_id(sid)) or any(payload_has_secrets(payload.get(k)) for k in PREV_REPLY_KEYS)
+
+
+def without_prev_reply(payload):
+    return {k: v for k, v in payload.items() if k not in PREV_REPLY_KEYS}

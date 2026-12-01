@@ -166,7 +166,7 @@ _CONFIG_RANGES = {
 }
 
 AGENT_NAME = "claude-code"
-_SYSTEM_PROMPT_PREFIXES = ("<task-notification>", "<agent-message from=", "<system-reminder>")
+_SYSTEM_PROMPT_PREFIXES = exclusion.SYSTEM_PROMPT_PREFIXES
 _NOT_A_PROMPT_PREFIXES = ("[Request interrupted by user", "<command-", "<local-command-")
 
 HTTP_TIMEOUT = 30
@@ -1078,26 +1078,127 @@ def _make_holds():
     for suf in _SIDECARS:
         side = DB_PATH + suf
         hold = side + ".n3mc-hold"
+        if not os.path.exists(side):
+            continue
+        if os.path.exists(hold):
+            # Made by another opening of the DB at the same moment; it can be a hard link to the
+            # live sidecar, so writing into it would overwrite the live -wal / -shm.
+            holds.append(hold)
+            continue
         try:
-            if os.path.exists(hold):
-                os.remove(hold)
-            if os.path.exists(side):
+            try:
+                os.link(side, hold)
+            except FileExistsError:
+                pass
+            except OSError:
+                tmp = f"{hold}.{os.getpid()}.{threading.get_ident()}.tmp"
                 try:
-                    os.link(side, hold)
-                except OSError:
-                    shutil.copy2(side, hold)
-                holds.append(hold)
+                    # Ordinary open(), not shutil.copy2: on Windows copy2 uses the OS file-copy
+                    # call, and while it runs another connection cannot open the live -shm for
+                    # writing ("attempt to write a readonly database").
+                    with open(side, "rb") as src, open(tmp, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    os.replace(tmp, hold)
+                finally:
+                    if os.path.exists(tmp):
+                        os.remove(tmp)
+            holds.append(hold)
         except OSError:
             pass
     return holds
 
 
 def _drop_holds():
+    if os.path.exists(_pending_path()):
+        return  # a setting-aside that did not finish still needs the held sidecars
     for suf in _SIDECARS:
         try:
             os.remove(DB_PATH + suf + ".n3mc-hold")
         except OSError:
             pass
+
+
+class QuarantineIncomplete(OSError):
+    """The corrupt DB was moved aside but one of its -wal / -shm files was not: no new DB may be
+    opened under the same name until it is (it would replay the old WAL)."""
+
+
+def _pending_path():
+    return DB_PATH + ".quarantine-pending"
+
+
+def _write_pending(backup):
+    path = _pending_path()
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"backup": backup}, f)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def _move_sidecars(backup):
+    """Move each -wal / -shm (else its held copy) next to the backup. Returns [(source, target, error)]."""
+    failed = []
+    for suf in _SIDECARS:
+        side = DB_PATH + suf
+        hold = side + ".n3mc-hold"
+        target = backup + suf
+        src = side if os.path.exists(side) else hold if os.path.exists(hold) else None
+        if src is None:
+            continue
+        try:
+            os.replace(src, target)
+        except OSError as e:
+            failed.append((src, target, e))
+    return failed
+
+
+def _finish_quarantine(backup):
+    """Move the sidecars next to `backup`; on success forget the pending state, drop the holds and
+    give the db_corrupt notice. A failure keeps everything and raises QuarantineIncomplete."""
+    failed = _move_sidecars(backup)
+    if failed:
+        moves = "; ".join(f"{src} -> {target} ({type(e).__name__}: {e})" for src, target, e in failed)
+        msg = (f"The memory DB failed its integrity check and was moved to {backup}, but its WAL files could not "
+               f"be moved next to it: {moves}. Nothing is saved until they are moved: close any program that "
+               f"holds them (N3MC tries again on the next save), or move each file to the path after the arrow "
+               f"by hand. Do not delete them: they may hold the most recent records.")
+        _notify("db_quarantine_incomplete", msg)
+        raise QuarantineIncomplete(msg)
+    try:
+        os.remove(_pending_path())
+    except FileNotFoundError:
+        pass
+    _drop_holds()
+    _clear_notice("db_quarantine_incomplete")
+    _err(f"N3MC: the memory DB failed its integrity check and was set aside as {backup}. A new empty DB "
+         f"is in use. To recover records: sqlite3 {backup} .recover | sqlite3 recovered.db "
+         "(rename the -wal / -shm files next to it first).")
+    _notify("db_corrupt", f"The memory DB failed its integrity check and was set aside as {backup}. A new empty "
+                          f"DB is in use. To recover records: sqlite3 {backup} .recover | sqlite3 recovered.db")
+    return backup
+
+
+def _resume_quarantine():
+    """A setting-aside that stopped half-way (the pending file exists): finish it before the DB is opened."""
+    path = _pending_path()
+    if not os.path.exists(path):
+        return
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            backup = json.load(f)["backup"]
+        if not isinstance(backup, str) or not backup:
+            raise ValueError("no backup path")
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        msg = (f"{path} cannot be read ({type(e).__name__}), so the memory DB is not opened. Move any "
+               f"{DB_PATH}-wal / -shm next to the newest {DB_PATH}.corrupt-*.bak with the same suffix, then "
+               f"delete {path}.")
+        _notify("db_quarantine_incomplete", msg)
+        raise QuarantineIncomplete(msg) from e
+    _finish_quarantine(backup)
 
 
 def _quarantine_db():
@@ -1108,30 +1209,24 @@ def _quarantine_db():
     while os.path.exists(backup):
         backup = f"{base}-{n}.bak"
         n += 1
-    os.replace(DB_PATH, backup)
-    for suf in _SIDECARS:
-        side = DB_PATH + suf
-        hold = side + ".n3mc-hold"
-        target = backup + suf
+    # the pending file first: if the sidecars cannot follow the main file, a later opening (this or
+    # another process) knows which backup they belong to and finishes the move
+    _write_pending(backup)
+    try:
+        os.replace(DB_PATH, backup)
+    except OSError:
         try:
-            if os.path.exists(side):
-                os.replace(side, target)
-            elif os.path.exists(hold):
-                os.replace(hold, target)
+            os.remove(_pending_path())
         except OSError:
             pass
-    _drop_holds()
-    _err(f"N3MC: the memory DB failed its integrity check and was set aside as {backup}. A new empty DB "
-         f"is in use. To recover records: sqlite3 {backup} .recover | sqlite3 recovered.db "
-         "(rename the -wal / -shm files next to it first).")
-    _notify("db_corrupt", f"The memory DB failed its integrity check and was set aside as {backup}. A new empty "
-                          f"DB is in use. To recover records: sqlite3 {backup} .recover | sqlite3 recovered.db")
-    return backup
+        raise
+    return _finish_quarantine(backup)
 
 
 def _connect_checked(pragma=None):
     """Open DB_PATH, run PRAGMA integrity_check / quick_check, set a corrupt DB aside, return the connection."""
     _ensure_dirs()
+    _resume_quarantine()
     _make_holds()
     try:
         try:
@@ -1158,6 +1253,7 @@ def _connect_checked(pragma=None):
 
 
 def _open_db():
+    _resume_quarantine()
     conn = get_connection(DB_PATH)
     init_db(conn)
     return conn
@@ -1763,58 +1859,16 @@ def _save_chunks(text, role, cfg, server_ok, session_id, turn_id):
 # ---------------------------------------------------------------------------
 
 def _strip_images(payload):
-    if payload is None:
-        return ""
-    if isinstance(payload, str):
-        return payload
-    if isinstance(payload, list):
-        parts = []
-        for p in payload:
-            if isinstance(p, str):
-                parts.append(p)
-            elif isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str):
-                parts.append(p["text"])
-        return "\n".join(parts)
-    return ""
+    return exclusion.strip_images(payload)
 
 
 def _extract_text(prompt):
-    if prompt is None:
-        return ""
-    if isinstance(prompt, list):
-        return _strip_images(prompt)
-    if not isinstance(prompt, str):
-        return ""
-    s = prompt.strip()
-    if s.startswith("["):
-        try:
-            arr = json.loads(s)
-        except ValueError:
-            return prompt
-        if (isinstance(arr, list) and arr
-                and all(isinstance(x, dict) and isinstance(x.get("type"), str) for x in arr)):
-            return _strip_images(arr)
-    return prompt
+    return exclusion.extract_text(prompt)
 
 
 def _user_prompt_text(text):
     """The user's own text, or None for a system input to skip (§4.5 'skip system inputs')."""
-    if text is None:
-        return None
-    s = text.strip()
-    if s.startswith("<system-reminder>"):
-        while s.startswith("<system-reminder>"):
-            end = s.find("</system-reminder>")
-            if end < 0:
-                return None
-            s = s[end + len("</system-reminder>"):].lstrip()
-        rest = s.strip()
-        if not rest or rest.startswith(_SYSTEM_PROMPT_PREFIXES):
-            return None
-        return rest
-    if s.startswith(_SYSTEM_PROMPT_PREFIXES):
-        return None
-    return text
+    return exclusion.user_prompt_text(text)
 
 
 def _turn_id_file(session_id):
@@ -1831,12 +1885,23 @@ def _read_turn_id(session_id):
 
 
 def _write_turn_id(session_id, turn_id):
+    """Write the turn_id file through a temporary file and os.replace, so a failed write leaves the
+    previous turn_id whole. Returns False when it could not be written."""
+    path = _turn_id_file(session_id)
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
     try:
         _ensure_dirs()
-        with open(_turn_id_file(session_id), "w", encoding="utf-8") as f:
-            f.write(turn_id)
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(turn_id)
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        return True
     except OSError as e:
         _err(f"N3MC: the turn_id file could not be written ({e})")
+        return False
 
 
 def _transcript_user_text(msg):
@@ -1963,6 +2028,24 @@ def _ensure_server_or_none(cfg) -> bool:
         return False
 
 
+def _record_exclusion(session_id, prev_turn):
+    """Record on disk that the new turn is excluded, so the Stop hook and the next completion (other
+    processes) drop its reply. Two records: a turn_id that starts with `skip-` and the skip_ marker.
+    When the turn_id file cannot be written it still names the previous turn, so that turn is marked
+    instead. Returns False when nothing could be recorded. A failure is logged without any text."""
+    new_turn = exclusion.new_excluded_turn_id()
+    wrote = _write_turn_id(session_id, new_turn)
+    marked = exclusion.mark(session_id, new_turn)
+    marked_prev = None
+    if not wrote:
+        marked_prev = exclusion.mark(session_id, prev_turn)
+    if not (wrote and marked):
+        _audit({"ts": _now_ts(), "hook": "UserPromptSubmit", "stage": "exclusion_write_failed",
+                "turn_id_written": wrote, "marker_written": marked, "previous_turn_marked": marked_prev})
+        _err("N3MC: the exclusion of this turn could not be fully written to the data folder.")
+    return bool(wrote or marked_prev)
+
+
 def cmd_hook_submit() -> int:
     """UserPromptSubmit: repair -> save the previous reply -> search -> save the user message."""
     _, payload = _read_stdin_json()
@@ -1977,15 +2060,15 @@ def cmd_hook_submit() -> int:
         sys.stdout.write(render_placeholder(NO_RESULTS))
         return 0
     prev_turn = _read_turn_id(session_id)
-    # a save refusal or a credential in the prompt: the whole turn is dropped before the audit,
-    # the search and the DB (the reply of the same turn is dropped by the marker)
-    prompt_out = exclusion.prompt_excluded(text)
-    if prompt_out:
-        new_turn = str(uuid.uuid4())
-        _write_turn_id(session_id, new_turn)
-        exclusion.mark(session_id, new_turn)
+    # a save refusal or a credential in the prompt or elsewhere in the event (not in the previous
+    # reply it carries): the whole turn is dropped before the audit, the search and the DB. The
+    # reply of the same turn is dropped by the Stop hook, which must find the exclusion on disk.
+    if exclusion.current_event_excluded(payload, text):
+        notices = [exclusion.EXCLUDED_NOTICE]
+        if not _record_exclusion(session_id, prev_turn):
+            notices.append(exclusion.NOT_RECORDED_NOTICE)
         _err("N3MC: turn excluded from memory.")
-        sys.stdout.write(render_placeholder(NO_RESULTS, [exclusion.EXCLUDED_NOTICE]))
+        sys.stdout.write(render_placeholder(NO_RESULTS, notices))
         return 0
     cfg = _load_config()
     server_ok = _ensure_server_or_none(cfg)
