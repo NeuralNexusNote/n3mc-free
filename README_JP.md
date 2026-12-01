@@ -346,6 +346,8 @@ cat ~/.n3mc/.memory/audit.log | tail -3
 
 指示書どおりの検索にするには、`vector_min_cos` を 0.85、`fts_stopwords` を false、ほかの設定を 0 にします。前の版が書いた `config.json` では、`vector_min_cos` は書いてある値のままです。
 
+CPU で動く小さなクロスエンコーダーによる並べ直し(`rerank_enabled`)、答えになる記録のない事実の質問で行を Top matches に出さない判定(`evidence_gate_enabled`)、同じ文を 2 回差し込まない設定(`pair_dedupe_enabled`)は、指示書にあります。並べ直しのモデルは、サーバーの初回起動時に約 150 MB をダウンロードします。
+
 ### バックアップと復元
 
 記憶を別の環境に移行する場合や、安全のためにバックアップする場合は `~/.n3mc/` 配下の以下の 2 ファイルを保管してください：

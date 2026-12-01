@@ -349,6 +349,8 @@ This code also turns on search settings that are **not in the specification**. T
 
 To get the specification's search, write `vector_min_cos` 0.85, `fts_stopwords` false and 0 for the other settings. A `config.json` written by an older version keeps its own `vector_min_cos`.
 
+The specification includes the CPU cross-encoder rerank (`rerank_enabled`), the judgement that keeps rows out of Top matches for a fact question no stored record answers (`evidence_gate_enabled`), and the setting that does not inject the same text twice (`pair_dedupe_enabled`). The rerank model is a download of about 150 MB the first time the server starts.
+
 ### Backup and restore
 
 To migrate memories to another environment or keep a safe backup, save these 2 files
