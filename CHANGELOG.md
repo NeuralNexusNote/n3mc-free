@@ -7,14 +7,26 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [1.9.4] - Unreleased
 
 ### Added
-- **Cross-encoder rerank on the CPU (not in the specification).** After the existing ranking has chosen and
-  ordered the Top-match candidates, a small cross-encoder (`hotchpotch/japanese-reranker-xsmall-v2`) reads the
-  question and each of the first `rerank_candidates` (20) rows and reorders them by
-  `rerank_alpha` (0.6) * cross-encoder score + (1 - alpha) * score / top score. Only the order changes; the
-  shown scores do not. Versions of the same content are put back newest-first afterwards. The model loads
-  once when the server starts; if it cannot load, or fails on a query, the order stays as it was. New settings:
-  `rerank_enabled`, `rerank_model`, `rerank_alpha`, `rerank_candidates`, `rerank_query_chars`;
-  `SPEC_SEARCH_SETTINGS` sets `rerank_enabled` to false.
+- **Cross-encoder rerank on the CPU (specification §5, step 5b).** After the existing ranking has chosen and
+  ordered the Top-match candidates, a small cross-encoder (`hotchpotch/japanese-reranker-xsmall-v2`, about
+  150 MB) reads the question and each of the first `rerank_candidates` (20) rows and reorders them by
+  `rerank_alpha` (0.6) * cross-encoder score + (1 - alpha) * filter_score / top filter_score. Only the order
+  changes; the shown scores do not. Versions of the same content are put back newest-first afterwards. The
+  model loads once when the server starts; if it cannot load, or fails on a query, the order stays as it was.
+  Settings: `rerank_enabled`, `rerank_model`, `rerank_alpha`, `rerank_candidates`, `rerank_query_chars`.
+- **No Top matches for a fact question that no stored record answers (specification §5, step 6b).** For a
+  short question that asks for a fact (when, who, where, how much, ...), when no row reaches
+  `evidence_min_rerank` (0.1; `evidence_min_rerank_latin` 0.02 for a question without kana or kanji) by the
+  rerank model, the rows are shown only as weak matches with a note that they do not answer the question, and
+  `/search` returns `"no_evidence": true`. Setting: `evidence_gate_enabled`.
+- **The same chunk is not injected twice** (`pair_dedupe_enabled`): a chunk shown under Top matches appears in
+  the Q-A exchange as `_(shown above as [n])_`.
+- The review prompts of the recommended workflow (Phase 3) add a second prompt that asks to reduce answers
+  presented from records that are only related.
+
+### Changed
+- A row that collapses identical content now takes every value except its ranking values from the newest
+  record (before, only id, timestamp, turn_id, agent_name, session_id and rowid were moved).
 
 ### Fixed
 - **The previous reply is recovered from the transcript also when it contains a

@@ -346,10 +346,10 @@ This code also turns on search settings that are **not in the specification**. T
 | `top_matches_session_max` | 2 | At most this many Top matches from the current session (already in Claude's context) while other sessions have matches; slots left free go back to the current session |
 | `cross_lang_min_cos` | 0.80 | The closest record in the other language can be a Top match |
 | `semantic_rescue_min_cos` / `semantic_rescue_margin` | 0.80 / 0.02 | The closest exchange can be a Top match when it is clearly ahead of the others |
-| `rerank_enabled` | true (spec false) | A small cross-encoder (CPU) reads the question and each candidate and reorders the Top-match candidates; only the order changes. It loads once when the server starts (a download of about 100 MB the first time); if it cannot load, the order stays as it was |
-| `rerank_model` / `rerank_alpha` / `rerank_candidates` / `rerank_query_chars` | `hotchpotch/japanese-reranker-xsmall-v2` / 0.6 / 20 / 300 | The model; the weight of the cross-encoder against the existing score; how many of the best rows are reordered; how many characters of a long question it reads |
 
-To get the specification's search, write `vector_min_cos` 0.85, `fts_stopwords` false, `rerank_enabled` false and 0 for the other settings. A `config.json` written by an older version keeps its own `vector_min_cos`.
+To get the specification's search, write `vector_min_cos` 0.85, `fts_stopwords` false and 0 for the other settings. A `config.json` written by an older version keeps its own `vector_min_cos`.
+
+The specification includes the CPU cross-encoder rerank (`rerank_enabled`), the judgement that keeps rows out of Top matches for a fact question no stored record answers (`evidence_gate_enabled`), and the setting that does not inject the same text twice (`pair_dedupe_enabled`). The rerank model is a download of about 150 MB the first time the server starts.
 
 ### Backup and restore
 

@@ -371,7 +371,8 @@ def rerank_scores(query, texts):
 
 def _rerank_by_cross_encoder(results, query, cfg):
     """Reorder the rows by alpha * cross-encoder score + (1 - alpha) * filter_score / top filter_score. Only the
-    order changes (score and filter_score stay). A failure of any kind returns the rows as they were."""
+    order changes (score and filter_score stay); the model's score goes into the internal value rerank_score.
+    A failure of any kind returns the rows as they were (and with no rerank_score)."""
     if len(results) < 2:
         return results
     try:
@@ -380,12 +381,63 @@ def _rerank_by_cross_encoder(results, query, cfg):
         ce = rerank_scores(q, [_RERANK_PREFIX_RE.sub("", r["content"], count=1) for r in results])
         top = max(r["filter_score"] for r in results) or 1.0
         blend = {id(r): alpha * c + (1 - alpha) * r["filter_score"] / top for r, c in zip(results, ce)}
-        return sorted(results, key=lambda r: (blend[id(r)], r.get("timestamp") or "", r.get("id") or ""),
-                      reverse=True)
+        out = sorted(results, key=lambda r: (blend[id(r)], r.get("timestamp") or "", r.get("id") or ""),
+                     reverse=True)
+        for r, c in zip(results, ce):
+            r["rerank_score"] = round(float(c), 6)
+        return out
     except Exception as e:  # noqa: BLE001
         if "rerank model unavailable" not in str(e):
             print(f"Warning: rerank skipped ({type(e).__name__}: {e})", file=sys.stderr)
         return results
+
+
+# A question that asks for a stored fact (when, who, where, how much, which, what + counter or particle), and not
+# its indefinite forms (いつか, どこか, 何か, 何度, 誰でも ...), or a short question that ends with は.
+_FACT_QUESTION_RE = re.compile(
+    r"いつ(?!か|でも|も|までも)|(?:誰|だれ)(?!か|でも|も)|どこ(?!か|でも|にも|も)|どちら|どっち|いくら(?!でも|か)"
+    r"|何(?=日|時|曜|番|人|円|回|年|月|件|個|名|分|歳|色|語|階|台|枚|本|社|の|を|に|で(?!も)|が|は)"
+    r"|なに(?!か|も|より)|なん(?=日|時|曜|番|人|円|回|年|月|件|個|名|分|歳)|(?<!な)どの(?!よう)"
+    r"|どれ(?=が|を|に|で|は|です|くらい|ぐらい|[?？]|$)|は[?？]?$"
+    r"|\b(?:who|when|where|which|what|how (?:much|many|long|old))\b", re.I)
+FACT_QUESTION_MAX_CHARS = 120
+# Kana and kanji (CJK ideographs, their extensions and compatibility forms, half-width katakana)
+_KANA_KANJI_RE = re.compile(r"[぀-ヿㇰ-ㇿ㐀-䶿一-鿿豈-﫿ｦ-ﾟ]")
+
+
+def is_fact_question(query):
+    """A short question (1-120 characters) that asks for a stored fact (not a request or an opinion)."""
+    q = (query or "").strip()
+    return 0 < len(q) <= FACT_QUESTION_MAX_CHARS and bool(_FACT_QUESTION_RE.search(q))
+
+
+def evidence_floor(query, cfg):
+    """evidence_min_rerank for a question with kana or kanji, evidence_min_rerank_latin for one with neither:
+    the rerank model gives the right English rows lower scores."""
+    if _KANA_KANJI_RE.search(query or ""):
+        return float(_cfg(cfg, "evidence_min_rerank"))
+    return float(_cfg(cfg, "evidence_min_rerank_latin"))
+
+
+def _no_evidence(results, query, cfg):
+    """True when the query is a fact question and no row reaches evidence_floor() by the rerank model. A single
+    row (the rerank does not run for one) is scored here. No judgement when the rerank is off or failed."""
+    if not (_cfg(cfg, "evidence_gate_enabled") and _cfg(cfg, "rerank_enabled")) or not is_fact_question(query):
+        return False
+    scored = [r["rerank_score"] for r in results if "rerank_score" in r]
+    if not scored:
+        if len(results) != 1:
+            return False              # several rows and no score: the rerank failed
+        r = results[0]
+        try:
+            q = rerank_query_text(query, int(_cfg(cfg, "rerank_query_chars")))
+            r["rerank_score"] = round(float(rerank_scores(q, [_RERANK_PREFIX_RE.sub("", r["content"], count=1)])[0]), 6)
+        except Exception as e:  # noqa: BLE001
+            if "rerank model unavailable" not in str(e):
+                print(f"Warning: evidence check skipped ({type(e).__name__}: {e})", file=sys.stderr)
+            return False
+        scored = [r["rerank_score"]]
+    return max(scored) < evidence_floor(query, cfg)
 
 
 # ---------------------------------------------------------------------------
@@ -402,8 +454,10 @@ _DEFAULTS = {
     # back with n3memory.SPEC_SEARCH_SETTINGS (vector_min_cos 0.85, fts_stopwords false, 0 for the rest).
     "fts_stopwords": True, "kw_only_min_terms": 3, "top_matches_max": 5, "top_matches_session_max": 2,
     "cross_lang_min_cos": 0.80, "semantic_rescue_min_cos": 0.80, "semantic_rescue_margin": 0.02,
-    # Cross-encoder rerank of the rows before the Top matches are cut (CPU only, not in the specification)
+    # Cross-encoder rerank (§5 step 5b), no evidence for a fact question (step 6b), no chunk twice (§5 render)
     "rerank_enabled": True, "rerank_alpha": 0.6, "rerank_query_chars": 300, "rerank_candidates": 20,
+    "evidence_gate_enabled": True, "evidence_min_rerank": 0.1, "evidence_min_rerank_latin": 0.02,
+    "pair_dedupe_enabled": True,
 }
 
 def _cfg(cfg, key):
@@ -567,6 +621,9 @@ def rerank_by_reply_similarity(conn, results, query_vec, cfg):
         return results
 
 
+_RANK_KEYS = ("score", "filter_score", "cos_sim", "keyword_relevance", "_version_group", "rerank_score")
+
+
 def _collapse_identical_content(results):
     """Keep one row per identical content at the highest position, with the newest record's data."""
     by_content = {}
@@ -583,9 +640,14 @@ def _collapse_identical_content(results):
             out.append(r)
             continue
         newest = max(group, key=lambda g: (g.get("timestamp") or "", g.get("id") or ""))
-        merged = dict(r)
-        for k in ("id", "timestamp", "turn_id", "agent_name", "session_id", "rowid"):
-            merged[k] = newest.get(k)
+        # The ranking values stay with the position; every other value comes from the newest record, so the
+        # row's id, time, session and agent all name the same record.
+        merged = dict(newest)
+        for k in _RANK_KEYS:
+            if k in r:
+                merged[k] = r[k]
+            else:
+                merged.pop(k, None)
         out.append(merged)
     return out
 
@@ -837,14 +899,22 @@ def hybrid_search(conn, query, cfg=None, session_id=None, since=None, until=None
 
     target = min(int(_cfg(cfg, "min_results")), limit)  # 7
     weak_rows = []
-    if target > 0 and len(main) < target:
-        in_main = {r["rowid"] for r in main}
+    # 6b: a fact question that no row answers (by the rerank model) gets no Top matches; its first rows
+    # become weak matches instead (the records are kept)
+    no_evidence = bool(main) and _no_evidence(main, query, cfg)
+    if no_evidence:
+        demoted, main = main[:max(0, target)], []
+        for w in demoted:
+            w["_weak"] = True
+        weak_rows.extend(demoted)
+    if target > 0 and len(main) + len(weak_rows) < target:
+        in_main = {r["rowid"] for r in main + weak_rows}
         pool = [w for rid, w in weak_pool.items() if rid not in in_main
                 and w["filter_score"] >= WEAK_MIN_FILTER_SCORE]
         pool.sort(key=lambda w: (w["filter_score"], w.get("timestamp") or "", w.get("id") or ""), reverse=True)
-        contents = {r["content"] for r in main}
+        contents = {r["content"] for r in main + weak_rows}
         counts = {}
-        for r in main:
+        for r in main + weak_rows:
             if r.get("turn_id") is not None:
                 counts[r["turn_id"]] = counts.get(r["turn_id"], 0) + 1
         for w in pool:
@@ -863,7 +933,10 @@ def hybrid_search(conn, query, cfg=None, session_id=None, since=None, until=None
 
     results = [_public_row(r) for r in main] + [_public_row(r, weak=True) for r in weak_rows]
     pairs, omitted = _build_pairs(conn, results, cfg)  # 8
-    return {"results": results, "pairs": pairs, "pairs_omitted": omitted}
+    out = {"results": results, "pairs": pairs, "pairs_omitted": omitted}
+    if no_evidence:
+        out["no_evidence"] = True
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -883,6 +956,8 @@ def _fmt_saved(ts) -> str:
 
 HEADER = "# Recalled Memory Context"
 NO_RESULTS = "_No relevant memories found._"
+NO_EVIDENCE_NOTE = ("_(No stored record answers this question; the rows below are only related. "
+                    "Do not take a date, number or decision from them as the answer.)_")
 VERSION_NOTE = ("_If several versions of the same content appear, the one with the newest `saved` "
                 "time is the current one._")
 
@@ -897,7 +972,7 @@ def _turn_mark(r):
     return f" turn={t}" if t else ""
 
 
-def render_memory_context(query, data, notices=None) -> str:
+def render_memory_context(query, data, notices=None, dedupe_pairs=False) -> str:
     results = (data or {}).get("results") or []
     pairs = (data or {}).get("pairs") or {}
     omitted = (data or {}).get("pairs_omitted") or {}
@@ -905,15 +980,20 @@ def render_memory_context(query, data, notices=None) -> str:
     weak = [r for r in results if r.get("weak")]
     out = [f"{HEADER}\nSearch query: {query}\n\n", _notice_lines(notices)]
     n = 0
+    shown_top = {}
     if strong:
         out.append("## Top matches (use these to answer the question)\n\n")
         out.append(VERSION_NOTE + "\n\n")
         for r in strong:
             n += 1
+            shown_top.setdefault(r.get("id"), n)
             out.append(f"## [{n}] score={r['score']:.4f} saved={_fmt_saved(r['timestamp'])} "
                        f"{r.get('agent_name') or '-'}{_turn_mark(r)}\n{r['content']}\n\n")
     else:
-        out.append(NO_RESULTS + "\n\n")
+        out.append(NO_RESULTS + "\n")
+        if (data or {}).get("no_evidence"):
+            out.append(NO_EVIDENCE_NOTE + "\n")
+        out.append("\n")
     if weak:
         out.append("## Possibly related (weak matches — may be unrelated)\n\n")
         for r in weak:
@@ -931,7 +1011,9 @@ def render_memory_context(query, data, notices=None) -> str:
             saved = f" saved={_fmt_saved(rows[0]['timestamp'])}" if rows else ""
             out.append(f"### turn_id: {t}{saved}\n")
             for row in rows:
-                out.append(row["content"] + "\n")
+                # a chunk already printed under Top matches is not printed twice (pair_dedupe_enabled)
+                k = shown_top.get(row.get("id")) if dedupe_pairs else None
+                out.append((row["content"] if k is None else f"_(shown above as [{k}])_") + "\n")
             if t in omitted:
                 out.append(f"_({omitted[t]} more chunk(s) of this exchange omitted. Full text: "
                            f"`python -m n3memorycore.n3memory --show-turn {t}`)_\n")

@@ -113,19 +113,24 @@ DEFAULT_CONFIG = {
     "cross_lang_min_cos": 0.80,
     "semantic_rescue_min_cos": 0.80,
     "semantic_rescue_margin": 0.02,
-    # Cross-encoder rerank on the CPU (not in the specification); rerank_enabled false = the specification
+    # Cross-encoder rerank on the CPU (§5 step 5b), no evidence for a fact question (step 6b),
+    # no chunk twice in one injected block (pair_dedupe_enabled)
     "rerank_enabled": True,
     "rerank_model": "hotchpotch/japanese-reranker-xsmall-v2",
     "rerank_alpha": 0.6,
     "rerank_query_chars": 300,
     "rerank_candidates": 20,
+    "evidence_gate_enabled": True,
+    "evidence_min_rerank": 0.1,
+    "evidence_min_rerank_latin": 0.02,
+    "pair_dedupe_enabled": True,
 }
 
 # The specification's values for the search settings above that differ from it. Writing these into
 # config.json gives the search of the specification.
 SPEC_SEARCH_SETTINGS = {"vector_min_cos": 0.85, "fts_stopwords": False, "kw_only_min_terms": 0,
                         "top_matches_max": 0, "top_matches_session_max": 0, "cross_lang_min_cos": 0,
-                        "semantic_rescue_min_cos": 0, "rerank_enabled": False}
+                        "semantic_rescue_min_cos": 0}
 
 # key -> (kind, low, low_inclusive, high)   kind: "int" (JSON integer only) or "num" (int or float)
 _CONFIG_RANGES = {
@@ -154,6 +159,8 @@ _CONFIG_RANGES = {
     "rerank_alpha": ("num", 0, True, 1),
     "rerank_query_chars": ("int", 20, True, 2000),
     "rerank_candidates": ("int", 2, True, 1365),
+    "evidence_min_rerank": ("num", 0, True, 1),
+    "evidence_min_rerank_latin": ("num", 0, True, 1),
 }
 
 AGENT_NAME = "claude-code"
@@ -1927,7 +1934,8 @@ def _search_output(query, cfg, server_ok, session_id=None, since=None, until=Non
         return render_placeholder(f"_(memory search unavailable: HTTP {e.code})_", _take_notices())
     except Exception as e:  # noqa: BLE001
         return render_placeholder(f"_(memory search unavailable: {type(e).__name__})_", _take_notices())
-    return render_memory_context(query, data, _take_notices())
+    return render_memory_context(query, data, _take_notices(),
+                                 dedupe_pairs=bool(cfg.get("pair_dedupe_enabled", True)))
 
 
 def _read_stdin_json():
