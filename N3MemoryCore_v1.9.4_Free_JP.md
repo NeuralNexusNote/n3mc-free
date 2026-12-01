@@ -543,6 +543,7 @@ PRAGMA wal_autocheckpoint = 1000;
   "reply_sim_alpha":      0.3,
   "reply_sim_floor":      0.80,
   "reply_sim_span":       0.15,
+  "weak_related_bonus":   0.025,
   "rerank_enabled":       true,
   "rerank_model":         "hotchpotch/japanese-reranker-xsmall-v2",
   "rerank_alpha":         0.6,
@@ -565,6 +566,7 @@ PRAGMA wal_autocheckpoint = 1000;
 - `pair_top_n` / `pair_max_chars`: Q-A の往復を差し込むのは上位 `pair_top_n` 件の往復だけ、合計 `pair_max_chars` 字まで（§5「Q-A ペアリング契約」）。
 - `version_order_enabled` / `version_sim_threshold` / `version_min_chars`: 同じ内容の新しい版を上に並べる処理（§5）。`0.98` も `multilingual-e5-base` で測った値。
 - `reply_sim_rerank_enabled` / `reply_sim_alpha` / `reply_sim_floor` / `reply_sim_span`: 返答との近さで並べ直す処理（§5「検索結果の絞り込みと並べ方」の 2b）。既定は off。`0.80` と `0.15` は `multilingual-e5-base` で測った値で、埋め込みのモデルを替えるとコサインの分布が変わるので、測り直す。
+- `weak_related_bonus`: 弱い候補を補うときの関連語の加点の重み（規定値 `0.025`、§5「検索結果の絞り込みと並べ替え」の手順 7）。`0` で加点しない。
 - `rerank_enabled` / `rerank_model` / `rerank_alpha` / `rerank_query_chars` / `rerank_candidates`: CPU のクロスエンコーダーで上位の結果を並べ直す処理（§5 の手順 5b）。`false` で並べ直さない。
 - `evidence_gate_enabled` / `evidence_min_rerank` / `evidence_min_rerank_latin`: 答えになる記録のない事実の質問で、行を Top matches に出さない処理（§5 の手順 6b）。下限は、かなか漢字を含む質問が `evidence_min_rerank`、含まない質問が `evidence_min_rerank_latin`。`rerank_enabled` が `false` のときは働かない。
 - `pair_dedupe_enabled`: Top matches に出した分割を、Q-A の往復でもう一度出さない（§5「Q-A ペアリング契約」5）。
@@ -942,7 +944,7 @@ db_path = base_dir + "\\data\\memory.db" # NG
 | `min_results` | 整数 | ≥ 0 |
 | `half_life_days` | 数値（int または float） | > 0 |
 | `bm25_min_threshold` | 数値 | ≥ 0 |
-| `min_score`, `vector_min_cos`, `relative_min_score_ratio`, `version_sim_threshold`, `reply_sim_alpha`, `reply_sim_floor`, `rerank_alpha`, `evidence_min_rerank`, `evidence_min_rerank_latin` | 数値 | 0〜1 |
+| `min_score`, `vector_min_cos`, `relative_min_score_ratio`, `version_sim_threshold`, `reply_sim_alpha`, `reply_sim_floor`, `rerank_alpha`, `evidence_min_rerank`, `evidence_min_rerank_latin`, `weak_related_bonus` | 数値 | 0〜1 |
 | `reply_sim_span` | 数値 | > 0 |
 | `rerank_query_chars` | 整数 | 20〜2000 |
 | `rerank_candidates` | 整数 | 2〜1365 |
@@ -1743,7 +1745,8 @@ N3MC は「完全保存」を謳う製品である。フックの書き込み経
      - 理由: 並べ直しのモデルは質問と答えの組で学習しているので、依頼や感想のような会話の発言には、答えになる記録にも低い点を付ける。すべての質問を点で切ると、会話の質問の正解が上位から落ちる。事実を尋ねる質問では、答えのない質問の行の点は低く、答えのある行の点は高い。かなも漢字も含まない質問（英語）では、答えになる記録にもモデルが低めの点を付けるので、下限を別にする。
 7. **弱い候補による最低件数の補充**: 手順 6（6b を含む）の後に残った結果（6b で弱い候補にした行も数える）が `min(min_results, search_result_limit)` 件に満たないとき、**この検索で取得したが手順 1・2・4 で落ちた候補**から、足りない分を足す。
    - 弱い候補になるのは、手順 1 の `vector_min_cos` で落ちたベクトル候補（**実際の `cos_sim` で計算する**。FTS のみヒットとしての `0.0` ではない）と、`min_score`（手順 2）・相対の足切り（手順 4）で落ちた結果。手順 1 で落ちて FTS にもヒットした記録は、実際の `cos_sim` と `keyword_relevance` を持つ 1 件の候補とする。`filter_score` が `1e-6` 未満（類似度もキーワードも寄与なし。float32 のベクトルの L2 → cos の変換では、直交するベクトルでも約 `1e-7` が残るので、ちょうど `0` とは比べない）の候補は足さない。`since` / `until` の範囲は普通の結果と同じく効く（弱い候補も同じ絞り込み済みの検索から来る）。
-   - **`filter_score` の高い順**に取る（同じ値なら `(timestamp, id)` の新しいほうが先）。`score` は普通の結果と同じ式で計算して `score=` に表示するが、弱い候補の並び順には使わない。
+   - **`filter_score` に次の関連語の加点を足した値の高い順**に取る（加点のない候補は `filter_score` だけ。同じ値なら `(timestamp, id)` の新しいほうが先）。`score` は普通の結果と同じ式で計算して `score=` に表示するが、弱い候補の並び順には使わない。加点は並び順にだけ使い、`filter_score`・`score` には入れない。採用の下限（`1e-6`）は加点前の `filter_score` で見る。
+   - **関連語の加点**（`weak_related_bonus`、規定値 `0.025`。`0` で行わない）: 手順 6 の後の結果（6b で弱い候補にした行を含む）の先頭 3 行のうち `turn_id` のある行を、`turn_id` ごとに最初の 1 行だけ取る（種の行）。種の往復が 2 つ未満なら加点しない。各行の本文を `fts_index_text` に通して小文字にし、質問のバイグラムの語と同じ規則（`build_bigram_query` の語の分け方）で語の集合にする。種の往復の 2 つ以上に現れ、小文字にした質問のバイグラムの語に含まれない語を**関連語**とする。手順 6 の後の結果と、採用できる弱い候補（`filter_score` が `1e-6` 以上で結果にない行）を合わせた N 行について、各行が含む関連語を求め、df をその語を含む行の数として、df ≤ N / 4 の語だけに IDF = log(1 + (N − df + 0.5) / (df + 0.5)) を与える。弱い候補ごとに、含む関連語の IDF の大きいほうから 2 個を足し、`weak_related_bonus` を掛けた値を加点とする。使うのはこの検索で取得済みの行だけで、SQL もモデルも追加で呼ばない。手順 6 までの結果とその順は変えない。理由: 何回かの往復に分けて話した事実（複数セッションの会話）では、答えの往復が質問の語を含まず、下限を下回ることが多い。上位の別々の往復が共有する珍しい語は、同じ話題の別の往復を指す。
    - 手順 5（同じ content の集約）と手順 6（turn_id ごとに 2 件まで）は、足す行にも、**すでに結果にある行と合わせて**当てる。content が結果の行と同じ候補や、その `turn_id` の行がすでに結果に 2 件ある候補は飛ばして次を見る。
    - 合計が `min(min_results, search_result_limit)` に達するか、候補がなくなったら止める。足した行にはすべて `_weak` の印を付ける（`/search` では `"weak": true`、§4.5）。弱い候補は常に普通の行のすべてより後に来る。
    - `min_results: 0` ではこの手順を行わない。空のクエリには候補がないので、何も返さない。
@@ -1975,7 +1978,7 @@ python -m pytest tests/ -v
 | `TestModelRetry` | モデルの読み込みに失敗したあと、`get_model()` は 60 秒間再試行しない（読み込み関数は偽物に差し替え）、`$N3MC_EMBED_MODEL` は効かない |
 | `TestPackaging` | `psutil` が `pyproject.toml` の `dependencies` に入っている |
 | `TestRepairLocking` | `BUSY_TIMEOUT_SECONDS` は 10。`/repair` がバッチを埋め込んでいる間（1 件 0.2 秒の代役のモデル）に、別の接続が 0.5 秒以内に `BEGIN IMMEDIATE` を取れる。同じ未インデックスの行に対して 2 つの修復を同時に動かしても、どちらもエラーなく終わり、どの行もベクトルは 1 つだけ残る。`_start_server` は、`/health` が別のフォルダを返すサーバーを使わない（`port_conflict`、False を返す） |
-| `TestWeakMatches` | 下限を通った結果が 1 件で `min_results: 3` なら弱い候補が 2 件足され、`filter_score` の順に並び、`/search` で `"weak": true` が付き、普通の行の後に来る、`vector_min_cos` 未満の候補は実際の cos で足される（`filter_score` もその cos で計算）、`min_results: 0` では何も足さない、十分な件数が通ったときは足さない、`search_result_limit` が `min_results` より小さければ合計はその上限まで、結果の行と同じ content の候補や、すでに 2 件ある `turn_id` の候補は飛ばす、`filter_score` が `1e-6` 未満の候補（直交するベクトル）は足さない、弱い候補は `pairs` に使わない、空のクエリでは弱い候補も返さない |
+| `TestWeakMatches` | 下限を通った結果が 1 件で `min_results: 3` なら弱い候補が 2 件足され、`filter_score` の順に並び、`/search` で `"weak": true` が付き、普通の行の後に来る、`vector_min_cos` 未満の候補は実際の cos で足される（`filter_score` もその cos で計算）、`min_results: 0` では何も足さない、十分な件数が通ったときは足さない、`search_result_limit` が `min_results` より小さければ合計はその上限まで、結果の行と同じ content の候補や、すでに 2 件ある `turn_id` の候補は飛ばす、`filter_score` が `1e-6` 未満の候補（直交するベクトル）は足さない、弱い候補は `pairs` に使わない、空のクエリでは弱い候補も返さない、Top matches の先頭の別々の 2 往復が共有し質問にない語を含む弱い候補が、`filter_score` のより高い候補より先に来る（1 つの往復の 2 行だけでは加点しない。`weak_related_bonus: 0` では `filter_score` の順）、`weak_related_bonus` の既定は `0.025` |
 
 ### Layer 5: `test_search_port.py`（モデル不要）
 

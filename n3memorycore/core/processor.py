@@ -3,6 +3,7 @@ import math
 import re
 import sys
 import time
+from collections import Counter
 from datetime import datetime, timezone
 
 from .database import (
@@ -449,7 +450,7 @@ _DEFAULTS = {
     "vector_min_cos": 0.82, "relative_min_score_ratio": 0.6, "min_results": 3, "pair_top_n": 3,
     "pair_max_chars": 3000, "version_order_enabled": True, "version_sim_threshold": 0.98,
     "version_min_chars": 100, "reply_sim_rerank_enabled": False, "reply_sim_alpha": 0.3,
-    "reply_sim_floor": 0.80, "reply_sim_span": 0.15,
+    "reply_sim_floor": 0.80, "reply_sim_span": 0.15, "weak_related_bonus": 0.025,
     # Search improvements (CPU only, not in the specification). The specification's behaviour comes
     # back with n3memory.SPEC_SEARCH_SETTINGS (vector_min_cos 0.85, fts_stopwords false, 0 for the rest).
     "fts_stopwords": True, "kw_only_min_terms": 3, "top_matches_max": 5, "top_matches_session_max": 2,
@@ -729,6 +730,35 @@ def _public_row(r, weak=False):
     }
 
 
+def _related_evidence_bonus(query, top_matches, pool, weight, stopwords=False):
+    """Step 7, the related-term bonus: terms shared by two or more distinct turns among the first
+    three results, and not in the question, point to the other records of the same story. Each weak
+    candidate gets `weight` x the sum of its two highest IDFs of such terms, the IDF taken over the
+    results and the weak candidates only (no extra SQL, no model call)."""
+    seeds = {}
+    for row in top_matches[:3]:
+        if row.get("turn_id"):
+            seeds.setdefault(row["turn_id"], row)
+    if len(seeds) < 2 or not pool:
+        return {}
+
+    def terms(row):
+        return set(bigram_terms(fts_index_text(row["content"]).casefold(), stopwords))
+
+    query_terms = set(bigram_terms(query.casefold(), stopwords))
+    support = Counter(term for row in seeds.values() for term in terms(row) - query_terms)
+    corroborated = {term for term, count in support.items() if count >= 2}
+    if not corroborated:
+        return {}
+    candidates = {row["rowid"]: terms(row) & corroborated for row in [*top_matches, *pool]}
+    frequency = Counter(term for matched in candidates.values() for term in matched)
+    total = len(candidates)
+    weights = {term: math.log1p((total - count + 0.5) / (count + 0.5))
+               for term, count in frequency.items() if count <= total / 4}
+    return {rid: weight * sum(sorted((weights[t] for t in matched if t in weights), reverse=True)[:2])
+            for rid, matched in candidates.items() if matched}
+
+
 def hybrid_search(conn, query, cfg=None, session_id=None, since=None, until=None, query_vec=None,
                   embed_fn=None):
     """Vector + FTS search with the ranking formula and the result shaping of §5.
@@ -911,7 +941,12 @@ def hybrid_search(conn, query, cfg=None, session_id=None, since=None, until=None
         in_main = {r["rowid"] for r in main + weak_rows}
         pool = [w for rid, w in weak_pool.items() if rid not in in_main
                 and w["filter_score"] >= WEAK_MIN_FILTER_SCORE]
-        pool.sort(key=lambda w: (w["filter_score"], w.get("timestamp") or "", w.get("id") or ""), reverse=True)
+        # related-term bonus (weak_related_bonus, 0 = off): words that distinct leading results
+        # share lift the weak candidates of the same story (a fact told over several exchanges)
+        weight = float(_cfg(cfg, "weak_related_bonus") or 0)
+        bonus = _related_evidence_bonus(query, main + weak_rows, pool, weight, stop) if weight > 0 else {}
+        pool.sort(key=lambda w: (w["filter_score"] + bonus.get(w["rowid"], 0.0), w.get("timestamp") or "",
+                                 w.get("id") or ""), reverse=True)
         contents = {r["content"] for r in main + weak_rows}
         counts = {}
         for r in main + weak_rows:

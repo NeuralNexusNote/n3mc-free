@@ -24,10 +24,6 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The review prompts of the recommended workflow (Phase 3) add a second prompt that asks to reduce answers
   presented from records that are only related.
 
-### Changed
-- A row that collapses identical content now takes every value except its ranking values from the newest
-  record (before, only id, timestamp, turn_id, agent_name, session_id and rowid were moved).
-
 ### Fixed
 - **The previous reply is recovered from the transcript also when it contains a
   raw U+2028, U+2029 or U+0085.** The transcript was split into lines with
@@ -118,6 +114,8 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   exchange is read with `--show-turn` (no code change).
 
 ### Changed
+- A row that collapses identical content now takes every value except its ranking values from the newest
+  record (before, only id, timestamp, turn_id, agent_name, session_id and rowid were moved).
 - **Search improvements on by default (code only, not in the spec).** The
   code was generated again from the specification, which dropped the search
   settings of 1.9.1; they are back, with one more:
@@ -144,6 +142,15 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   3: 38 → 45, cross-language within the first 3: 0 → 7 of 10, unanswerable
   questions with an unrelated record: 9 → 2 of 15. Code generated from the
   specification does not have these settings.
+- **Weak matches of the same story come first (specification §5, step 7).**
+  New setting `weak_related_bonus` (0.025; `0` turns it off). When the weak
+  matches fill up to `min_results`, words that two or more distinct exchanges
+  among the first three results share (and the question does not contain)
+  lift the weak candidates holding them: `weak_related_bonus` × the sum of
+  their two highest IDFs, counted over the results and the weak candidates of
+  the same search only (no extra SQL, no model call). Top matches and their
+  order do not change. This helps a fact told over several exchanges
+  (multi-session conversations such as LoCoMo).
 - The specification version now matches the package version: the
   specification is `N3MemoryCore_v1.9.4_Free_EN.md` / `_JP.md`, and code
   generated from it reports version 1.9.4.

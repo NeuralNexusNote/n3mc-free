@@ -104,6 +104,7 @@ DEFAULT_CONFIG = {
     "reply_sim_alpha": 0.3,
     "reply_sim_floor": 0.80,
     "reply_sim_span": 0.15,
+    "weak_related_bonus": 0.025,
     # Search improvements (CPU only, not in the specification). The specification's behaviour comes
     # back with SPEC_SEARCH_SETTINGS below (vector_min_cos 0.85, fts_stopwords false, 0 for the rest).
     "fts_stopwords": True,
@@ -156,6 +157,7 @@ _CONFIG_RANGES = {
     "cross_lang_min_cos": ("num", 0, True, 1),
     "semantic_rescue_min_cos": ("num", 0, True, 1),
     "semantic_rescue_margin": ("num", 0, True, 1),
+    "weak_related_bonus": ("num", 0, True, 1),
     "rerank_alpha": ("num", 0, True, 1),
     "rerank_query_chars": ("int", 20, True, 2000),
     "rerank_candidates": ("int", 2, True, 1365),
