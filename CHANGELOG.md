@@ -112,6 +112,40 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   cap of 2 always appear in `pairs`: they appear only when their exchange is
   selected for `pairs` and fits within `pair_max_chars`; otherwise the
   exchange is read with `--show-turn` (no code change).
+- **Opening the DB keeps its `-wal` / `-shm` as the specification says.** The
+  hold of each sidecar is a hard link, or a copy made under a temporary name
+  and renamed; a hold made at the same moment by another opening is left
+  unchanged. Before, an existing hold was deleted and made again, so two
+  openings at once could overwrite the live `-shm` and the DB was set aside as
+  corrupt. The copy reads the sidecar through an ordinary `open()`, not
+  `shutil.copy2`: on Windows, while `copy2` runs, another connection cannot
+  open the live `-shm` for writing and its save failed with
+  `attempt to write a readonly database`.
+- **A save refusal sent as an array of text parts no longer reaches
+  `audit.log`.** The `n3mc-hook` entry point and `--hook-submit` now take the
+  user's text with the same functions (`exclusion.py`: the multimodal array,
+  its JSON string, leading `<system-reminder>` blocks), so both decide the same
+  way.
+- **The reply of a refused turn no longer reaches `audit.log` through the next
+  prompt.** When the previous reply carried in `last_assistant_message` is
+  dropped, the entry point writes the audit line without it (`raw` and
+  `payload`).
+- **A credential elsewhere in the event drops the turn.** A credential in, for
+  example, `metadata` stopped the audit line but the prompt was still searched
+  and saved, and so was the reply. A credential only in
+  `last_assistant_message` still drops only that reply.
+- **A refused turn stays excluded when its marker cannot be written.** The
+  turn_id of an excluded turn starts with `skip-` and the turn_id file is
+  written through a temporary file and `os.replace`; when the turn_id file
+  cannot be written, the previous turn_id is marked instead. A failed write is
+  logged without any text, and a notice says so when nothing could be
+  recorded. Before, a failed marker let the Stop hook save the reply.
+- **A WAL that could not be set aside is no longer lost.** When a sidecar of a
+  corrupt DB cannot be moved next to its backup, the held sidecar is kept, no
+  new DB is opened under the same name, and the notice
+  `db_quarantine_incomplete` gives the paths; the next opening finishes the
+  move to the same backup (`n3memory.db.quarantine-pending`). Before, the
+  holds were deleted and `db_corrupt` said the DB was set aside.
 
 ### Changed
 - A row that collapses identical content now takes every value except its ranking values from the newest
@@ -156,6 +190,11 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   generated from it reports version 1.9.4.
 
 ### Docs
+- The note at the end of the specification no longer says that the RAG score
+  is unlikely to exceed 7: recent changes can score higher. It now asks for
+  improvements whatever the score.
+- The steps for a Python that Claude Code cannot see yet also say to quit
+  Claude from the "^" at the right end of the taskbar.
 - README: the ready-made PostgreSQL edition (`n3mc-pro-pg-team`) is described
   as an edition for a team in one organization.
 
