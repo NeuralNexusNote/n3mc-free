@@ -4,7 +4,7 @@ All notable changes to N3MemoryCore Free are documented here.
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.9.4] - Unreleased
+## [1.9.4] - 2026-12-01
 
 ### Added
 - **Cross-encoder rerank on the CPU (specification §5, step 5b).** After the existing ranking has chosen and
