@@ -1355,6 +1355,45 @@ class TestDbCorrupt:
         assert "db_corrupt" in _notices()
         assert not [p for p in os.listdir(n3memory.MEMORY_DIR) if p.endswith(".n3mc-hold")]
 
+    def _sidecars(self):
+        for suf in ("-wal", "-shm"):
+            with open(n3memory.DB_PATH + suf, "wb") as f:
+                f.write(b"live" + suf.encode() * 100)
+
+    def test_existing_hold_left_unchanged(self, monkeypatch):
+        self._sidecars()
+        before = {}
+        for suf in ("-wal", "-shm"):
+            side = n3memory.DB_PATH + suf
+            os.link(side, side + ".n3mc-hold")
+            with open(side, "rb") as f:
+                before[suf] = f.read()
+        writes = []
+        real_copy = shutil.copy2
+        monkeypatch.setattr(n3memory.shutil, "copy2", lambda s, d, *a, **k: writes.append(d) or real_copy(s, d, *a, **k))
+        monkeypatch.setattr(n3memory.os, "link", lambda *a: (_ for _ in ()).throw(OSError("no links")))
+        holds = n3memory._make_holds()
+        assert len(holds) == 2 and not writes
+        for suf in ("-wal", "-shm"):
+            side = n3memory.DB_PATH + suf
+            assert os.path.samefile(side, side + ".n3mc-hold")
+            with open(side, "rb") as f:
+                assert f.read() == before[suf]
+
+    def test_copy_hold_through_temp_name(self, monkeypatch):
+        self._sidecars()
+        monkeypatch.setattr(n3memory.os, "link", lambda *a: (_ for _ in ()).throw(OSError("no links")))
+        holds = n3memory._make_holds()
+        assert len(holds) == 2
+        for suf in ("-wal", "-shm"):
+            side = n3memory.DB_PATH + suf
+            assert not os.path.samefile(side, side + ".n3mc-hold")
+            with open(side, "rb") as a, open(side + ".n3mc-hold", "rb") as b:
+                assert a.read() == b.read()
+        assert not [p for p in os.listdir(n3memory.MEMORY_DIR) if p.endswith(".tmp")]
+        n3memory._drop_holds()
+        assert not [p for p in os.listdir(n3memory.MEMORY_DIR) if p.endswith(".n3mc-hold")]
+
     def test_quick_check_once_per_process(self, monkeypatch, cfg):
         seen = []
         real = n3memory._connect_checked

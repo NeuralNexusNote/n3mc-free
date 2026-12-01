@@ -1078,15 +1078,27 @@ def _make_holds():
     for suf in _SIDECARS:
         side = DB_PATH + suf
         hold = side + ".n3mc-hold"
+        if not os.path.exists(side):
+            continue
+        if os.path.exists(hold):
+            # Made by another opening of the DB at the same moment; it can be a hard link to the
+            # live sidecar, so writing into it would overwrite the live -wal / -shm.
+            holds.append(hold)
+            continue
         try:
-            if os.path.exists(hold):
-                os.remove(hold)
-            if os.path.exists(side):
+            try:
+                os.link(side, hold)
+            except FileExistsError:
+                pass
+            except OSError:
+                tmp = f"{hold}.{os.getpid()}.{threading.get_ident()}.tmp"
                 try:
-                    os.link(side, hold)
-                except OSError:
-                    shutil.copy2(side, hold)
-                holds.append(hold)
+                    shutil.copy2(side, tmp)
+                    os.replace(tmp, hold)
+                finally:
+                    if os.path.exists(tmp):
+                        os.remove(tmp)
+            holds.append(hold)
         except OSError:
             pass
     return holds
