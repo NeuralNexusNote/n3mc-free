@@ -1093,7 +1093,11 @@ def _make_holds():
             except OSError:
                 tmp = f"{hold}.{os.getpid()}.{threading.get_ident()}.tmp"
                 try:
-                    shutil.copy2(side, tmp)
+                    # Ordinary open(), not shutil.copy2: on Windows copy2 uses the OS file-copy
+                    # call, and while it runs another connection cannot open the live -shm for
+                    # writing ("attempt to write a readonly database").
+                    with open(side, "rb") as src, open(tmp, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
                     os.replace(tmp, hold)
                 finally:
                     if os.path.exists(tmp):

@@ -1369,8 +1369,8 @@ class TestDbCorrupt:
             with open(side, "rb") as f:
                 before[suf] = f.read()
         writes = []
-        real_copy = shutil.copy2
-        monkeypatch.setattr(n3memory.shutil, "copy2", lambda s, d, *a, **k: writes.append(d) or real_copy(s, d, *a, **k))
+        real_replace = os.replace
+        monkeypatch.setattr(n3memory.os, "replace", lambda s, d: writes.append(d) or real_replace(s, d))
         monkeypatch.setattr(n3memory.os, "link", lambda *a: (_ for _ in ()).throw(OSError("no links")))
         holds = n3memory._make_holds()
         assert len(holds) == 2 and not writes
@@ -1383,8 +1383,19 @@ class TestDbCorrupt:
     def test_copy_hold_through_temp_name(self, monkeypatch):
         self._sidecars()
         monkeypatch.setattr(n3memory.os, "link", lambda *a: (_ for _ in ()).throw(OSError("no links")))
+        # The copy must not go through shutil.copy2 (on Windows it blocks other connections
+        # from opening the live -shm for writing).
+        monkeypatch.setattr(n3memory.shutil, "copy2", lambda *a, **k: (_ for _ in ()).throw(AssertionError("copy2 used")))
+        moves = []
+        real_replace = os.replace
+        monkeypatch.setattr(n3memory.os, "replace", lambda s, d: moves.append((s, d)) or real_replace(s, d))
         holds = n3memory._make_holds()
         assert len(holds) == 2
+        assert len(moves) == 2
+        for src, dst in moves:
+            assert dst.endswith(".n3mc-hold") and src.endswith(".tmp") and src != dst
+            assert os.path.dirname(os.path.abspath(src)) == os.path.dirname(os.path.abspath(dst))
+        assert sorted(d for _, d in moves) == sorted(n3memory.DB_PATH + suf + ".n3mc-hold" for suf in ("-wal", "-shm"))
         for suf in ("-wal", "-shm"):
             side = n3memory.DB_PATH + suf
             assert not os.path.samefile(side, side + ".n3mc-hold")
@@ -1393,6 +1404,32 @@ class TestDbCorrupt:
         assert not [p for p in os.listdir(n3memory.MEMORY_DIR) if p.endswith(".tmp")]
         n3memory._drop_holds()
         assert not [p for p in os.listdir(n3memory.MEMORY_DIR) if p.endswith(".n3mc-hold")]
+
+    def test_hold_made_at_same_moment_kept_as_link(self, monkeypatch):
+        # Another opening links the hold between our exists() check and our os.link().
+        self._sidecars()
+        before = {}
+        for suf in ("-wal", "-shm"):
+            with open(n3memory.DB_PATH + suf, "rb") as f:
+                before[suf] = f.read()
+        real_link = os.link
+
+        def link_then_exists(src, dst):
+            real_link(src, dst)
+            raise FileExistsError(dst)
+
+        monkeypatch.setattr(n3memory.os, "link", link_then_exists)
+        moves = []
+        real_replace = os.replace
+        monkeypatch.setattr(n3memory.os, "replace", lambda s, d: moves.append(d) or real_replace(s, d))
+        holds = n3memory._make_holds()
+        assert len(holds) == 2 and not moves
+        for suf in ("-wal", "-shm"):
+            side = n3memory.DB_PATH + suf
+            assert os.path.samefile(side, side + ".n3mc-hold")
+            with open(side, "rb") as f:
+                assert f.read() == before[suf]
+        assert not [p for p in os.listdir(n3memory.MEMORY_DIR) if p.endswith(".tmp")]
 
     def test_quick_check_once_per_process(self, monkeypatch, cfg):
         seen = []
