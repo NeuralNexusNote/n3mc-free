@@ -85,7 +85,8 @@ def test_secret_in_transcript_prev_reply_not_completed(monkeypatch, capsys, tmp_
 
 @pytest.mark.parametrize("text", [
     '{"api_key": "abcd1234efgh"}', "password: `Zx9!kLm2pQ`", "Bearer abcdefghijklmnop1234",
-    "-----BEGIN RSA PRIVATE KEY-----", "パスワード：Qw3rty!9xz"])
+    "-----BEGIN RSA PRIVATE KEY-----", "パスワード：Qw3rty!9xz",
+    "password: Tr0ub4dor", "password: hunterHunter", "secret: correcthorsebatterystaple"])
 def test_credential_forms_detected(text):
     assert exclusion.has_secrets(text)
 
@@ -97,7 +98,8 @@ def test_nested_event_values_detected():
 @pytest.mark.parametrize("text", [
     "API key: 環境変数から読みます", "api_key = os.environ['API_KEY']", "password: xxxxxx", "token: $TOKEN",
     "この関数は結果を保存しないで返すように直して", "Why does the hook never save the reply when the server is down?",
-    "ok", "はい", "保存処理を実装してください"])
+    "ok", "はい", "保存処理を実装してください",
+    "the password: required field is missing", "api_key: string in the OpenAPI schema", "例: `password: sunshine`"])
 def test_ordinary_text_not_excluded(text):
     assert not exclusion.prompt_excluded(text)
 

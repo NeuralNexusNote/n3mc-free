@@ -57,6 +57,11 @@ def has_secrets(text):
             continue
         if re.fullmatch(r"(?:x+|\*+|your[_-]?[a-z_-]+|placeholder|dummy|example|changeme)", value, re.I):
             continue
+        # A plain word ("required", "string", "sunshine") describes a field; it is not a secret. A
+        # secret-looking value has a digit or a symbol, mixes cases inside the word, or is long.
+        if re.fullmatch(r"[A-Za-z]+", value) and len(value) < 16 and (value.islower() or value.isupper()
+                                                                       or value.istitle()):
+            continue
         if len(value) >= 6 and re.fullmatch(r"[A-Za-z0-9_./+~!@#$%^&*()=:-]+", value):
             return True
     return False
