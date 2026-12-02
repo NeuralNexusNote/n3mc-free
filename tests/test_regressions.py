@@ -2081,7 +2081,7 @@ class TestBackupInitRepairReembedNotices:
     that cannot be stopped, notices written at the same time, session ids that clean to one file name."""
 
     def test_backup_command_is_the_one_in_the_documents(self):
-        for name in ("README.md", "README_JP.md", "N3MemoryCore_v1.9.4_Free_EN.md", "N3MemoryCore_v1.9.4_Free_JP.md"):
+        for name in ("README.md", "README_JP.md", "N3MemoryCore_v1.9.5_Free_EN.md", "N3MemoryCore_v1.9.5_Free_JP.md"):
             with open(os.path.join(REPO_ROOT, name), encoding="utf-8") as f:
                 assert BACKUP_CMD in f.read(), name
 

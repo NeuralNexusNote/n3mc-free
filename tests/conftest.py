@@ -102,10 +102,6 @@ def _no_model(name):
     raise RuntimeError("the embedding model is not loaded in this test")
 
 
-def _no_reranker():
-    raise RuntimeError("rerank model unavailable")
-
-
 @pytest.fixture(autouse=True)
 def isolate(tmp_path, monkeypatch):
     home = tmp_path / "home"
@@ -146,9 +142,6 @@ def isolate(tmp_path, monkeypatch):
     monkeypatch.setattr(processor, "_model_failed_at", None)
     monkeypatch.setattr(processor, "_configured_model", MODEL_NAME)
     monkeypatch.setattr(processor, "_load_model", _no_model)
-    monkeypatch.setattr(processor, "_reranker", None)
-    monkeypatch.setattr(processor, "_rerank_failed_at", None)
-    monkeypatch.setattr(processor, "get_reranker", _no_reranker)   # the rerank keeps the order unless a test sets one
     (data / "config.json").write_text(json.dumps({"server_port": TEST_PORT}), encoding="utf-8")
     yield {"home": home, "data": data, "mem": mem, "tmp": tmp_path}
 
