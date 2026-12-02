@@ -61,7 +61,7 @@ from .core.database import (
 from .core.processor import (
     embed_passage, cosine_sim_from_l2, hybrid_search,
     chunk_text, add_chunk_prefixes, purify_text, render_memory_context,
-    render_placeholder, sanitize_surrogates, set_embed_model, set_rerank_model, _fmt_saved, NO_RESULTS,
+    render_placeholder, sanitize_surrogates, set_embed_model, _fmt_saved, NO_RESULTS,
 )
 from .core import processor as _processor
 
@@ -114,16 +114,7 @@ DEFAULT_CONFIG = {
     "cross_lang_min_cos": 0.80,
     "semantic_rescue_min_cos": 0.80,
     "semantic_rescue_margin": 0.02,
-    # Cross-encoder rerank on the CPU (§5 step 5b), no evidence for a fact question (step 6b),
     # no chunk twice in one injected block (pair_dedupe_enabled)
-    "rerank_enabled": True,
-    "rerank_model": "hotchpotch/japanese-reranker-xsmall-v2",
-    "rerank_alpha": 0.6,
-    "rerank_query_chars": 300,
-    "rerank_candidates": 20,
-    "evidence_gate_enabled": True,
-    "evidence_min_rerank": 0.1,
-    "evidence_min_rerank_latin": 0.02,
     "pair_dedupe_enabled": True,
 }
 
@@ -158,11 +149,6 @@ _CONFIG_RANGES = {
     "semantic_rescue_min_cos": ("num", 0, True, 1),
     "semantic_rescue_margin": ("num", 0, True, 1),
     "weak_related_bonus": ("num", 0, True, 1),
-    "rerank_alpha": ("num", 0, True, 1),
-    "rerank_query_chars": ("int", 20, True, 2000),
-    "rerank_candidates": ("int", 2, True, 1365),
-    "evidence_min_rerank": ("num", 0, True, 1),
-    "evidence_min_rerank_latin": ("num", 0, True, 1),
 }
 
 AGENT_NAME = "claude-code"
@@ -543,7 +529,6 @@ def _load_config():
         _clear_notice("config_unreadable")
         _clear_notice("config_type")
         set_embed_model(cfg["embed_model"])
-        set_rerank_model(cfg.get("rerank_model"))
         return cfg
     if state == "bad":
         cfg = dict(DEFAULT_CONFIG)
@@ -555,7 +540,6 @@ def _load_config():
         _CONFIG_RAW = raw
         _CFG = cfg
         set_embed_model(cfg["embed_model"])
-        set_rerank_model(cfg.get("rerank_model"))
         return cfg
     if state == "missing":  # pragma: no cover - created and removed repeatedly
         raise RuntimeError(f"{CONFIG_FILE} could not be created")
@@ -587,7 +571,6 @@ def _load_config():
     _CONFIG_RAW = raw
     _CFG = cfg
     set_embed_model(cfg["embed_model"])
-    set_rerank_model(cfg.get("rerank_model"))
     return cfg
 
 
@@ -1596,7 +1579,6 @@ def _server_port():
 async def lifespan(app_: FastAPI):
     cfg = _server_cfg()
     set_embed_model(cfg["embed_model"])
-    set_rerank_model(cfg.get("rerank_model"))
     try:
         _connect_checked("integrity_check").close()
     except Exception as e:  # noqa: BLE001
@@ -1605,11 +1587,6 @@ async def lifespan(app_: FastAPI):
         _processor.get_model()
     except Exception as e:  # noqa: BLE001
         _err(f"N3MC: the embedding model is not available; saving without vectors ({type(e).__name__}: {e})")
-    if cfg.get("rerank_enabled"):
-        try:
-            _processor.get_reranker()
-        except Exception:  # noqa: BLE001  (get_reranker reported it; searches keep their order)
-            pass
     yield
 
 

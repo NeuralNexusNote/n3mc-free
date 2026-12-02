@@ -4,6 +4,19 @@ All notable changes to N3MemoryCore Free are documented here.
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.5] - Unreleased
+
+### Removed
+- **The CPU cross-encoder rerank (specification §5, step 5b) and the judgement that gives no Top matches for a
+  fact question that no stored record answers (step 6b) are removed.** The rerank model
+  (`hotchpotch/japanese-reranker-xsmall-v2`, about 150 MB) is a Japanese-specialised model and was downloaded on
+  the first start. Nothing is downloaded for them any more, and the server no longer loads a rerank model. The
+  settings `rerank_enabled`, `rerank_model`, `rerank_alpha`, `rerank_candidates`, `rerank_query_chars`,
+  `evidence_gate_enabled`, `evidence_min_rerank` and `evidence_min_rerank_latin` are gone, and `/search` no longer
+  returns `"no_evidence"`. A `config.json` that still holds these keys keeps working; they are not read.
+  The ordering of the Top matches is as in 1.9.3; the other 1.9.4 changes (the weak-related bonus, no chunk twice,
+  and the fixes) stay.
+
 ## [1.9.4] - 2026-12-01
 
 ### Added
