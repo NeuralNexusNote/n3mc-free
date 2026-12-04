@@ -2138,6 +2138,8 @@ Opus will actually execute commands and generate a scorecard with two axes: **Me
 > - Language-optimized embedding model (e.g., multilingual-e5-large)
 > - Advanced chunking strategy (language- and structure-aware splitting)
 >
+> **Memory system design (facts)**: stored records are never replaced, merged or deleted automatically; this is the design for §1's "lifelong asset". Free has no command that deletes records (deleting one record, `/delete`, is a Pro feature; Free returns 403). A newer version of nearly the same text (records of different exchanges whose cosine similarity is at least `version_sim_threshold`, 0.98) is listed before the older version in search (§5 "Search Result Filtering and Ordering", step 3). A reworded update is not treated as a version; which one is newer is told by its `saved` time.
+>
 > Lenient scoring hides improvement opportunities — evaluate strictly. **Regardless of the score, have Opus specifically identify what is missing and always consult on improvements.**
 
 ---
