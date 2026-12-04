@@ -1747,9 +1747,9 @@ After implementation is complete, autonomously resolve the following tests and r
 > **Definition of "implementation complete"**: Autonomously execute tests 1–6 below → run `n3mc --init` (displays "saving will start from the next session") → run test 7.1 (hook registration check) → report ⭐⭐⭐⭐⭐. Tests 7.2 and 7.3 need a new session opened outside the project, so they are "checks after restart": they are not part of the conditions for completion, and are not counted as "unchecked" or as failures in the report (in the report, mention them only as 1–2 lines on what the user can look at after restarting). Tests 8–10 are verified automatically through live session activity (`--search` output, hook firing, conversation turns). All of these steps must finish before the implementation is considered done.
 
 > **Shape of the completion report**: so that the user does not miss the restart, write the completion report in this shape.
-> - At the **very top**, put the heading `## ⚠️ Claude Code must be restarted`, with the restart steps right below it. Test results and notes come after that. **The first line of the report must be this heading**; put nothing such as "Implementation complete" before it.
-> - At the **very end**, put the line `> ⚠️ **Memory does not work until Claude Code is restarted.**`
-> - Write the restart steps for beginners: one action per step, in plain words. Never reduce them to the single sentence "Restart Claude Code". Tell the user:
+> - **The restart request goes at the very end of the report.** Write the test results and notes first, then the heading `## ⚠️ Claude Code must be restarted`. Right below the heading, write in bold: "Click the triangle "^" at the right end of the taskbar (near the clock), right-click the Claude icon in it and quit", followed by the restart steps (below). The last line of the report is `> ⚠️ **Memory does not work until Claude Code is restarted.**`
+> - **Nothing comes after the restart request.** Finish all the work (tests, registration, clean-up) before writing the report. After the request, write no further paragraph or summary, run no tool and send no other reply. Reason: messages that follow push the request up off the screen, and the user misses the restart.
+> - After the bold sentence under the heading, write the restart steps for beginners: one action per step, in plain words. Never reduce them to the single sentence "Restart Claude Code". Tell the user:
 >   1. Close every open Claude Code (the desktop app, terminals, Claude Code in VS Code and other editors).
 >   2. Closing the window is not always enough: the app can keep running in the background. On Windows, open the "^" at the right end of the taskbar (near the clock); if a Claude icon is there, right-click it and quit.
 >   3. If unsure, sign out of Windows once and sign in again: Start menu → your account icon (bottom left) → **Sign out**. Restarting the PC also works.
@@ -2137,6 +2137,8 @@ Opus will actually execute commands and generate a scorecard with two axes: **Me
 > - Language-specific tokenization (e.g., MeCab / SudachiPy for Japanese)
 > - Language-optimized embedding model (e.g., multilingual-e5-large)
 > - Advanced chunking strategy (language- and structure-aware splitting)
+>
+> **Memory system design (facts)**: stored records are never replaced, merged or deleted automatically; this is the design for §1's "lifelong asset". Free has no command that deletes records (deleting one record, `/delete`, is a Pro feature; Free returns 403). A newer version of nearly the same text (records of different exchanges whose cosine similarity is at least `version_sim_threshold`, 0.98) is listed before the older version in search (§5 "Search Result Filtering and Ordering", step 3). A reworded update is not treated as a version; which one is newer is told by its `saved` time.
 >
 > Lenient scoring hides improvement opportunities — evaluate strictly. **Regardless of the score, have Opus specifically identify what is missing and always consult on improvements.**
 
