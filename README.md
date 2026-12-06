@@ -242,7 +242,7 @@ Let Claude Code generate the code from the specification:
 4. **Ask**: in the prompt box, send "Please implement N3MemoryCore according to the specification `N3MemoryCore_v1.9.5_Free_EN.md`."
 
 Claude Code shows the folder and asks you once to confirm it; then it writes the code, configures the hooks, and sets everything up. It stops instead if the folder holds other files, so that a project of yours is not overwritten.
-Setup takes roughly 15–30 minutes (varies by environment and model).
+Setup takes about 30 minutes to 1 hour (a measured example on a Hyper-V virtual machine took about 36 minutes; varies by environment and model).
 Memory kicks in from the next session. The generated code stays in that folder: deleting or moving it later stops the memory.
 
 ---
