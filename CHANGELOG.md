@@ -17,6 +17,10 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   The ordering of the Top matches is as in 1.9.3; the other 1.9.4 changes (the weak-related bonus, no chunk twice,
   and the fixes) stay.
 
+### Docs
+- README (EN / JP): the requirements now list the Claude Code plan and the generation effort of Method A — about
+  9,000 lines of Python with the tests, which takes time and consumes a lot of usage (tokens). No change to the code.
+
 ## [1.9.4] - 2026-12-01
 
 ### Added

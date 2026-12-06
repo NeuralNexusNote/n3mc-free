@@ -434,6 +434,8 @@ agent_name  (a display label, outside the hierarchy: "claude-code" for the hooks
 - **Claude Code** (required)
 - **Python 3.10+**
 - **OS**: Windows 11 and Ubuntu (tested). macOS is not supported.
+- **A Claude Code plan** — Pro, Max, Ultra, Team or Enterprise, or a Console (pay-as-you-go API) account. The free plan does not include Claude Code.
+- **Generation effort (Method A)** — Claude Code writes the code on your PC from the specification: about 9,000 lines of Python, tests included (an example generated in our development environment; the count varies a little from run to run). Generating and testing that much code takes time and consumes a lot of usage (tokens). Your Claude Code usage limit is shared with the chat, so check how much is left before you start. Sonnet is recommended. On the Pro plan (the lowest paid plan), generation alone can reach the limit. If it stops at the limit, send "Please continue" in the same session after the limit resets; it carries on from where it stopped.
 
 > To check if Python is installed, run `python --version` in your terminal.
 > If missing, Claude Code will guide you during setup.
