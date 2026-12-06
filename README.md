@@ -37,6 +37,36 @@ To install from PyPI instead (bonus), see [Method B: Install the package (bonus)
 > 🇯🇵 **[Click here for the Japanese Documentation (日本語版)](./README_JP.md)**
 > 🛡️ **[Development Philosophy & AI-Native Policy](./PHILOSOPHY.md)**
 
+## Requirements
+
+- **Claude Code** (required)
+- **Python 3.10+**
+- **OS**: Windows 11 and Ubuntu (tested). macOS is not supported.
+- **A Claude Code plan** — Pro, Max, Ultra, Team or Enterprise, or a Console (pay-as-you-go API) account. The free plan does not include Claude Code.
+- **Generation effort (Method A)** — Claude Code writes the code on your PC from the specification: about 9,000 lines of Python, tests included (an example generated in our development environment; the count varies a little from run to run). Generating and testing that much code takes time and consumes a lot of usage (tokens). Your Claude Code usage limit is shared with the chat, so check how much is left before you start. Sonnet is recommended. On the Pro plan (the lowest paid plan), generation alone can reach the limit. If it stops at the limit, send "Please continue" in the same session after the limit resets; it carries on from where it stopped.
+
+> To check if Python is installed, run `python --version` in your terminal.
+> If missing, Claude Code will guide you during setup.
+
+## About this project
+
+🛡️ AI-Native Development Policy
+This project prioritizes Instructions over Static Code. Please read our [Development Philosophy](./PHILOSOPHY.md) to understand why you should let AI generate your execution environment.
+
+> I know Java and C#, but Python is completely new to me.
+> The code Claude Code generated — I built it without fully understanding it.
+>
+> But I tested it, refined the specification, rebuilt it,
+> and shipped both Japanese and English versions — Free and Pro.
+>
+> Because if I could do it, so can you.
+>
+> The first draft of the specification was written by Copilot.
+> Claude Code turned it into working code. Gemini reviewed it.
+> Iterated across three AIs — that process is N3MemoryCore.
+
+**Two ways to install**: give the specification to Claude Code and let it build the system (primary), or `pip install` the reference build and run `n3mc --init` (bonus). Either way, no manual hook editing. (See [Setup](#setup) below.)
+
 ## How It Works
 
 ```
@@ -125,25 +155,6 @@ Another way to give Claude Code a memory is to let it read and write Markdown no
 | **Beyond conversations** | Documents and procedures can be kept too | Conversations only |
 
 **Recommended usage:** curated knowledge and documents people read → notes; the history of your conversations → N3MemoryCore. The two work together.
-
-## About this project
-
-🛡️ AI-Native Development Policy
-This project prioritizes Instructions over Static Code. Please read our [Development Philosophy](./PHILOSOPHY.md) to understand why you should let AI generate your execution environment.
-
-> I know Java and C#, but Python is completely new to me.
-> The code Claude Code generated — I built it without fully understanding it.
->
-> But I tested it, refined the specification, rebuilt it,
-> and shipped both Japanese and English versions — Free and Pro.
->
-> Because if I could do it, so can you.
->
-> The first draft of the specification was written by Copilot.
-> Claude Code turned it into working code. Gemini reviewed it.
-> Iterated across three AIs — that process is N3MemoryCore.
-
-**Two ways to install**: give the specification to Claude Code and let it build the system (primary), or `pip install` the reference build and run `n3mc --init` (bonus). Either way, no manual hook editing. (See [Setup](#setup) below.)
 
 ## Free or Lite? Which one to use
 
@@ -428,17 +439,6 @@ owner_id  (the data folder ~/.n3mc and its owner)
 
 agent_name  (a display label, outside the hierarchy: "claude-code" for the hooks)
 ```
-
-## Requirements
-
-- **Claude Code** (required)
-- **Python 3.10+**
-- **OS**: Windows 11 and Ubuntu (tested). macOS is not supported.
-- **A Claude Code plan** — Pro, Max, Ultra, Team or Enterprise, or a Console (pay-as-you-go API) account. The free plan does not include Claude Code.
-- **Generation effort (Method A)** — Claude Code writes the code on your PC from the specification: about 9,000 lines of Python, tests included (an example generated in our development environment; the count varies a little from run to run). Generating and testing that much code takes time and consumes a lot of usage (tokens). Your Claude Code usage limit is shared with the chat, so check how much is left before you start. Sonnet is recommended. On the Pro plan (the lowest paid plan), generation alone can reach the limit. If it stops at the limit, send "Please continue" in the same session after the limit resets; it carries on from where it stopped.
-
-> To check if Python is installed, run `python --version` in your terminal.
-> If missing, Claude Code will guide you during setup.
 
 ## Extensibility
 

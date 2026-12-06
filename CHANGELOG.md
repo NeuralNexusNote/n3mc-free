@@ -20,6 +20,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Docs
 - README (EN / JP): the requirements now list the Claude Code plan and the generation effort of Method A — about
   9,000 lines of Python with the tests, which takes time and consumes a lot of usage (tokens). No change to the code.
+- README (EN / JP): the setup time is now "about 30 minutes to 1 hour" (a measured run took about 36 minutes), and the Requirements and "About this project" sections come right after the disclaimer, before "How It Works".
 
 ## [1.9.4] - 2026-12-01
 
