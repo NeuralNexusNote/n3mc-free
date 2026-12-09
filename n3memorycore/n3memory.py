@@ -1124,10 +1124,13 @@ def _buffer_direct(content, agent_name=None, turn_id=None, session_id=None, cfg=
             if check_exact_duplicate(conn, content, turn_id=turn_id):
                 _clear_notice("save_failed")
                 return "skipped"
+            before = count_memories(conn)
             rowid = insert_memory_once(
                 conn, new_id(), content, now_iso(), cfg["owner_id"], None, local_id or cfg["local_id"],
                 agent_name, session_id or PROCESS_SESSION_ID, turn_id=turn_id,
             )
+            if rowid is not None and count_memories(conn) <= before:
+                raise RuntimeError("record count did not change after INSERT")
         finally:
             conn.close()
     except Exception as e:  # noqa: BLE001
@@ -2383,7 +2386,11 @@ def cmd_search(args):
     cfg = _load_config()
     query = sanitize_surrogates(args.search or "")
     session = os.environ.get("N3MC_SESSION_ID") or None
-    sys.stdout.write(_search_text(query, session, s, u, cfg))
+    try:
+        out = _search_text(query, session, s, u, cfg)
+    except Exception as e:  # noqa: BLE001  (--search always prints something: a degraded state is shown)
+        out = render_placeholder(f"_(memory search unavailable: {type(e).__name__})_")
+    sys.stdout.write(sanitize_surrogates(out))
     return 0
 
 
