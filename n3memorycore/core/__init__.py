@@ -1,1 +1,1 @@
-"""Core layers of N3MemoryCore: the database layer and the processing layer."""
+"""N3MemoryCore core layers: database and processing."""

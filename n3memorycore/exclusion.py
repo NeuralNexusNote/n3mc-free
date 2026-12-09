@@ -1,236 +1,347 @@
-"""Explicit save refusals and credentials: the turns that must not reach audit.log, search or the DB.
+"""Save refusals and credentials: turns that must never reach the audit log, the search or the DB.
 
-Imports only the standard library and paths, so the hook entry modules can use it before anything
-heavy is loaded.
+Standard library only (this module is imported by the hook entry points before anything else).
 """
+
 import hashlib
 import json
 import os
 import re
+import time
 import uuid
 
-from .paths import MEMORY_DIR, TURN_ID_FILE
+SYSTEM_PROMPT_PREFIXES = ("<task-notification>", "<agent-message from=", "<system-reminder>")
 
 EXCLUDED_NOTICE = "This turn was excluded from memory (a save refusal or a credential was detected)."
-NOT_RECORDED_NOTICE = ("The exclusion of this turn could not be recorded (the data folder could not be written), "
-                       "so its reply may still be saved. Check that the N3MC data folder is writable.")
-# The turn_id of an excluded turn starts with this, so the turn_id file alone tells every later
-# process that the turn is excluded (the skip_ marker file is the second record of the same fact).
-EXCLUDED_TURN_PREFIX = "skip-"
-# Input the user did not type (§4.5 "Skip system inputs").
-SYSTEM_PROMPT_PREFIXES = ("<task-notification>", "<agent-message from=", "<system-reminder>")
-# Keys of a UserPromptSubmit event that carry the previous turn's reply, not the current turn.
-PREV_REPLY_KEYS = ("last_assistant_message",)
+EXCLUSION_UNRECORDED_NOTICE = (
+    "The exclusion of this turn could not be recorded (the data folder could not be written), "
+    "so its reply may still be saved. Check that the N3MC data folder is writable."
+)
 
-_JA_REQUEST_END = r"(?=[。！!？?、,\s]*$|[。！!？?\r\n\u0085  ])"
-_NO_SAVE = re.compile(
-    r"(?:保存|記録|記憶)(?:を|は)?(?:しないで(?:ください)?|しなくて(?:も)?(?:いい|よい|大丈夫)|禁止|不要|やめて(?:ください)?|止めて(?:ください)?)"
-    + _JA_REQUEST_END + "|"
-    + r"(?:(?:記憶に|メモリに)残さないで|覚えないで)(?:ください)?" + _JA_REQUEST_END + "|"
-    + r"(?:^|[.!?\r\n\u0085  ]\s*)(?:please\s+)?(?:do not|don['’]t|never)\s+"
-    r"(?:save|store|record|remember)\s+(?:(?:this|that)(?:\s+(?:reply|message|turn|conversation|chat))?|anything|our conversation|my (?:message|reply))"
-    r"(?:\s+(?:in|to)\s+memory)?(?=\s*(?:[.!?,;\r\n\u0085  ]|$))|"
-    r"(?:off the record|do not add (?:this|that) to memory)", re.I)
-_SECRETS = re.compile(
-    r"-----BEGIN (?:RSA |OPENSSH |EC |DSA )?PRIVATE KEY-----|"
-    r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{20,}|"
-    r"github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|"
-    r"AIza[0-9A-Za-z_-]{30,})\b|"
-    r"\bBearer\s+[A-Za-z0-9._~+/-]{16,}\b", re.I)
-_CREDENTIAL_ASSIGNMENT = re.compile(
-    r"(?:\b(?:api[_ -]?key|access[_ -]?token|secret|password|passwd)|"
-    r"パスワード|秘密鍵|認証トークン)[\"']?\s*[:=：]\s*[\"'`]?(\S+?)(?=[\"'`;,}\]\s]|$)", re.I)
+_REMINDER_OPEN = "<system-reminder>"
+_REMINDER_CLOSE = "</system-reminder>"
+
+
+# ---------------------------------------------------------------- extracting the user's text
+
+def strip_images(payload):
+    """Text of a multimodal prompt: the "text" parts and plain strings, joined by newlines."""
+    if isinstance(payload, str):
+        return payload
+    if isinstance(payload, dict):
+        payload = [payload]
+    if not isinstance(payload, list):
+        return ""
+    parts = []
+    for part in payload:
+        if isinstance(part, str):
+            parts.append(part)
+        elif isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
+            parts.append(part["text"])
+    return "\n".join(p for p in parts if p)
+
+
+def _is_multimodal_list(value):
+    return (
+        isinstance(value, list)
+        and len(value) > 0
+        and all(isinstance(p, dict) and isinstance(p.get("type"), str) for p in value)
+    )
+
+
+def extract_text(prompt):
+    """The user's text. A JSON array of typed parts (images + text) is reduced to its text parts;
+    anything else that merely parses as JSON is the user's own text and is returned as typed."""
+    if prompt is None:
+        return ""
+    if isinstance(prompt, list):
+        return strip_images(prompt) if _is_multimodal_list(prompt) else ""
+    if not isinstance(prompt, str):
+        return ""
+    stripped = prompt.strip()
+    if stripped.startswith("["):
+        try:
+            data = json.loads(stripped)
+        except ValueError:
+            return prompt
+        if _is_multimodal_list(data):
+            return strip_images(data)
+    return prompt
+
+
+def strip_leading_reminders(text):
+    """Remove the <system-reminder> blocks at the start. Without a closing tag the text is returned as is."""
+    t = (text or "").lstrip()
+    if not t.startswith(_REMINDER_OPEN):
+        return text
+    while t.startswith(_REMINDER_OPEN):
+        end = t.find(_REMINDER_CLOSE)
+        if end < 0:
+            return text
+        t = t[end + len(_REMINDER_CLOSE):].lstrip()
+    return t.strip()
+
+
+def user_prompt_text(event):
+    """The user's own sentence in a UserPromptSubmit event (prompt, or message as its alias)."""
+    if not isinstance(event, dict):
+        return ""
+    raw = event.get("prompt")
+    if raw is None:
+        raw = event.get("message")
+    return strip_leading_reminders(extract_text(raw))
+
+
+# ---------------------------------------------------------------- save refusals
+
+_LINE_BREAKS_RE = re.compile("[  \u0085\x0b\x0c\x1c\x1d\x1e]")
+
+_JP_SUBJECT = (
+    "会話|やり取り|やりとり|内容|発言|返答|回答|メッセージ|話|これ|それ|ここ|以降|今回|やりとりの内容"
+)
+_JP_REFUSE = (
+    r"(?:やめて(?:ください|下さい|くれ|ほしい|欲しい)?|しないで(?:ください|下さい|くれ|ほしい|欲しい|ね|よ)?"
+    r"|してほしくない|しないでほしい|はいらない|は不要(?:です)?|禁止)"
+)
+_JP_END = r"(?=$|[\s。.!！?？、,」])"
+_JP_PATTERNS = [
+    re.compile(rf"(?:{_JP_SUBJECT})(?:の|を|は|も)?(?:保存|記録|記憶|メモリ)(?:は|を|も)?{_JP_REFUSE}{_JP_END}"),
+    re.compile(rf"(?:覚えないで|覚えておかないで|記憶しないで|記録しないで)(?:ください|下さい|くれ|ほしい|ね|よ)?{_JP_END}"),
+    re.compile(r"(?:オフレコ|ここだけの話)"),
+    re.compile(rf"(?:{_JP_SUBJECT})(?:は|を|も)?(?:覚えなくて(?:いい|もいい|よい|結構)|忘れて(?:ください|下さい)?){_JP_END}"),
+]
+_EN_LEAD = r"(?:^|[.!?\n;:,]\s*)(?:(?:please|kindly|and|also|just|now)\s+)*"
+_EN_PATTERNS = [
+    re.compile(
+        _EN_LEAD
+        + r"(?:do\s*n't|do\s+not|never|stop)\s+(?:saving|recording|remembering|storing|logging|save|record|remember|store|log)\s+"
+        r"(?:this|that|these|those|it|my|our|any|anything|the\s+(?:conversation|chat|message|reply|response|session))\b",
+        re.I,
+    ),
+    re.compile(r"\boff\s+the\s+record\b", re.I),
+    re.compile(
+        r"\b(?:i|we)\s+(?:do\s*n't|do\s+not)\s+want\s+(?:this|that|it|the\s+(?:conversation|chat|message|reply|response))\s+"
+        r"(?:to\s+be\s+)?(?:saved|recorded|remembered|stored|logged)\b",
+        re.I,
+    ),
+]
+
+
+def _normalize_for_refusal(text):
+    t = _LINE_BREAKS_RE.sub("\n", text or "")
+    return t.replace("’", "'").replace("‘", "'").replace("ʼ", "'")
 
 
 def is_save_refusal(text):
-    return bool(text) and bool(_NO_SAVE.search(text))
-
-
-def has_secrets(text):
-    if not text:
+    """True when the text asks that this conversation not be saved (not when it merely talks about saving)."""
+    t = _normalize_for_refusal(text)
+    if not t.strip():
         return False
-    if _SECRETS.search(text):
+    return any(p.search(t) for p in _JP_PATTERNS) or any(p.search(t) for p in _EN_PATTERNS)
+
+
+# ---------------------------------------------------------------- credentials
+
+_PRIVATE_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
+_TOKEN_RES = [
+    re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}"),
+    re.compile(r"\bghp_[A-Za-z0-9]{20,}"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\bAIza[0-9A-Za-z_\-]{30,}"),
+]
+_BEARER_RE = re.compile(r"\bBearer\s+([A-Za-z0-9._~+/\-]{16,}=*)")
+_ASSIGN_RE = re.compile(
+    r"(?<![A-Za-z0-9])[\"'`]?"
+    r"(api[_-]?key|access[_-]?token|auth[_-]?token|secret(?:[_-]?key)?|client[_-]?secret|password|passwd|パスワード|暗証番号)"
+    r"[\"'`]?\s*[:=：＝]\s*[\"'`]?([^\s\"'`,;}\]]+)",
+    re.I,
+)
+_DUMMY_RE = re.compile(r"^(?:[xX*•・.\-_#]{4,}|<.*>|\{\{.*\}\}|\$\{?.*|%.*%|\.\.\.)$")
+
+
+def _same_char(s):
+    return len(set(s)) <= 1
+
+
+def _looks_secret(value):
+    v = value.strip()
+    if len(v) < 6:
+        return False
+    if _DUMMY_RE.match(v) or _same_char(v):
+        return False
+    low = v.lower()
+    if low.startswith(("os.environ", "process.env", "getenv", "env[", "env.")) or "environ" in low and "(" in low:
+        return False
+    if any(c.isdigit() for c in v):
         return True
-    for match in _CREDENTIAL_ASSIGNMENT.finditer(text):
-        value = match.group(1).strip("\"'`")
-        if re.match(r"(?:os\.(?:environ|getenv)|getenv\(|process\.env\b|\$|%|<|環境変数)", value, re.I):
-            continue
-        if re.fullmatch(r"(?:x+|\*+|your[_-]?[a-z_-]+|placeholder|dummy|example|changeme)", value, re.I):
-            continue
-        # A plain word ("required", "string", "sunshine") describes a field; it is not a secret. A
-        # secret-looking value has a digit or a symbol, mixes cases inside the word, or is long.
-        if re.fullmatch(r"[A-Za-z]+", value) and len(value) < 16 and (value.islower() or value.isupper()
-                                                                       or value.istitle()):
-            continue
-        if len(value) >= 6 and re.fullmatch(r"[A-Za-z0-9_./+~!@#$%^&*()=:-]+", value):
+    if any(not c.isalnum() for c in v):
+        return True
+    has_lower = any(c.islower() for c in v)
+    has_upper = any(c.isupper() for c in v)
+    if has_lower and has_upper and not (v[0].isupper() and v[1:].islower()):
+        return True
+    return len(v) >= 16
+
+
+def has_credential(text):
+    if not text or not isinstance(text, str):
+        return False
+    if _PRIVATE_KEY_RE.search(text):
+        return True
+    for rx in _TOKEN_RES:
+        for m in rx.finditer(text):
+            body = m.group(0)
+            if not _same_char(body.split("-", 1)[-1].split("_")[-1]):
+                return True
+    for m in _BEARER_RE.finditer(text):
+        if _looks_secret(m.group(1)) or len(m.group(1)) >= 16:
+            return True
+    for m in _ASSIGN_RE.finditer(text):
+        if _looks_secret(m.group(2)):
             return True
     return False
 
 
-def strings(value):
-    """Every string in a JSON value; a key/value pair is also yielded joined, so a nested
-    {"password": "..."} is seen like `password: ...`."""
-    if isinstance(value, str):
-        yield value
-    elif isinstance(value, dict):
-        for key, item in value.items():
-            if isinstance(item, str):
-                yield f"{key}: {item}"
-            yield str(key)
-            yield from strings(item)
-    elif isinstance(value, list):
-        for item in value:
-            yield from strings(item)
+def iter_strings(obj):
+    """Every string in a nested structure: values, and the keys of nested objects."""
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(k, str):
+                yield k
+            yield from iter_strings(v)
+    elif isinstance(obj, (list, tuple)):
+        for v in obj:
+            yield from iter_strings(v)
 
 
-def payload_has_secrets(payload):
-    return any(has_secrets(s) for s in strings(payload))
+def _event_pair_strings(obj):
+    """key=value strings for nested objects, so that {"password": "Abc123xyz"} is seen as an assignment."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(v, str) and isinstance(k, str):
+                yield f'"{k}": "{v}"'
+            else:
+                yield from _event_pair_strings(v)
+    elif isinstance(obj, (list, tuple)):
+        for v in obj:
+            yield from _event_pair_strings(v)
 
 
-def marker_path(session_id, turn_id):
-    key = hashlib.sha256(f"{session_id or ''}\0{turn_id or ''}".encode("utf-8", "surrogatepass")).hexdigest()
-    return os.path.join(MEMORY_DIR, f"skip_{key}")
+def event_has_credential(event, skip_keys=("last_assistant_message",)):
+    """A credential in any string of the event, except the keys in skip_keys (the previous reply)."""
+    if not isinstance(event, dict):
+        return has_credential(event) if isinstance(event, str) else False
+    rest = {k: v for k, v in event.items() if k not in skip_keys}
+    for s in iter_strings(rest):
+        if has_credential(s):
+            return True
+    return any(has_credential(s) for s in _event_pair_strings(rest))
 
 
-def new_excluded_turn_id():
-    return EXCLUDED_TURN_PREFIX + str(uuid.uuid4())
+def text_excluded(text):
+    """The same two rules for any single text (a reply, a previous reply from the transcript)."""
+    return is_save_refusal(text) or has_credential(text)
 
 
-def is_marked(session_id, turn_id):
-    """The turn is excluded: its turn_id says so, or its skip_ marker exists. Without a turn_id the
-    marker of the empty turn_id is checked (written only when the turn_id file could not be)."""
-    if turn_id and str(turn_id).startswith(EXCLUDED_TURN_PREFIX):
-        return True
-    return os.path.exists(marker_path(session_id, turn_id or ""))
+def prompt_excluded(event):
+    """UserPromptSubmit: True when this turn must be left out entirely."""
+    return is_save_refusal(user_prompt_text(event)) or has_credential(user_prompt_text(event)) or event_has_credential(event)
 
 
-def mark(session_id, turn_id):
-    """Create the skip_ marker. Returns False when it could not be written."""
+# ---------------------------------------------------------------- recording an exclusion on disk
+
+def safe_session(session_id):
+    sid = session_id or ""
+    safe = re.sub(r"[^a-zA-Z0-9_-]", "_", sid)[:64]
+    if safe != sid:
+        safe += "-" + hashlib.sha256(sid.encode("utf-8", "replace")).hexdigest()[:16]
+    return safe
+
+
+def turn_id_path(memory_dir, session_id):
+    if not session_id:
+        return os.path.join(memory_dir, "turn_id.txt")
+    return os.path.join(memory_dir, f"turn_id_{safe_session(session_id)}.txt")
+
+
+def _marker_path(memory_dir, session_id, turn_id):
+    h = hashlib.sha256(((session_id or "") + "\0" + (turn_id or "")).encode("utf-8", "replace")).hexdigest()
+    return os.path.join(memory_dir, f"skip_{h}")
+
+
+def read_turn_id(memory_dir, session_id):
     try:
-        os.makedirs(MEMORY_DIR, exist_ok=True)
-        with open(marker_path(session_id, turn_id or ""), "a", encoding="utf-8"):
-            pass
-        return True
+        with open(turn_id_path(memory_dir, session_id), "r", encoding="utf-8") as f:
+            return f.read().strip()
     except OSError:
-        return False
+        return ""
 
 
-def turn_id_file(session_id):
-    if session_id:
-        sid = str(session_id)
-        safe = re.sub(r"[^a-zA-Z0-9_-]", "_", sid)[:64]
-        if safe != sid:  # changed or cut: two ids could share the name, so add a hash of the whole id
-            safe += "-" + hashlib.sha256(sid.encode("utf-8", "surrogatepass")).hexdigest()[:16]
-        return os.path.join(MEMORY_DIR, f"turn_id_{safe}.txt")
-    return TURN_ID_FILE
-
-
-def read_turn_id(session_id):
+def write_turn_id(memory_dir, session_id, turn_id):
+    """Atomic write (a temporary file in the same folder, then os.replace)."""
+    path = turn_id_path(memory_dir, session_id)
+    os.makedirs(memory_dir, exist_ok=True)
+    tmp = f"{path}.{uuid.uuid4().hex}.tmp"
     try:
-        with open(turn_id_file(session_id), "r", encoding="utf-8") as f:
-            return f.read().strip() or None
-    except OSError:
-        return None
-
-
-def prompt_excluded(prompt_text):
-    """A user prompt that must be dropped whole: an explicit save refusal or a credential."""
-    return is_save_refusal(prompt_text) or has_secrets(prompt_text)
-
-
-# --- the user's text of an event, the same way for the entry point and for --hook-submit -------------
-
-def strip_images(payload):
-    """The text of a message: a string as it is; of a multimodal array, the `text` of its text parts
-    (and plain-string parts) joined with a newline; anything else gives ""."""
-    if payload is None:
-        return ""
-    if isinstance(payload, str):
-        return payload
-    if isinstance(payload, list):
-        parts = []
-        for p in payload:
-            if isinstance(p, str):
-                parts.append(p)
-            elif isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str):
-                parts.append(p["text"])
-        return "\n".join(parts)
-    return ""
-
-
-def extract_text(prompt):
-    """The text of a prompt; a string is a multimodal array only when it parses as a non-empty JSON
-    array of objects that all have a string `type`."""
-    if prompt is None:
-        return ""
-    if isinstance(prompt, list):
-        return strip_images(prompt)
-    if not isinstance(prompt, str):
-        return ""
-    s = prompt.strip()
-    if s.startswith("["):
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(turn_id)
+        os.replace(tmp, path)
+    except BaseException:
         try:
-            arr = json.loads(s)
-        except ValueError:
-            return prompt
-        if (isinstance(arr, list) and arr
-                and all(isinstance(x, dict) and isinstance(x.get("type"), str) for x in arr)):
-            return strip_images(arr)
-    return prompt
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
 
 
-def user_prompt_text(text):
-    """The user's own text, or None for a system input to skip (leading <system-reminder> blocks removed)."""
-    if text is None:
-        return None
-    s = text.strip()
-    if s.startswith("<system-reminder>"):
-        while s.startswith("<system-reminder>"):
-            end = s.find("</system-reminder>")
-            if end < 0:
-                return None
-            s = s[end + len("</system-reminder>"):].lstrip()
-        rest = s.strip()
-        if not rest or rest.startswith(SYSTEM_PROMPT_PREFIXES):
-            return None
-        return rest
-    if s.startswith(SYSTEM_PROMPT_PREFIXES):
-        return None
-    return text
-
-
-def event_prompt(payload):
-    prompt = payload.get("prompt")
-    return payload.get("message") if prompt is None else prompt
-
-
-def event_text(payload):
-    """The user's text of a UserPromptSubmit event as --hook-submit saves and searches it (None: a system input)."""
-    raw_text = extract_text(event_prompt(payload))
-    return user_prompt_text(raw_text) if raw_text.strip() else raw_text
-
-
-_UNSET = object()
-
-
-def current_event_excluded(payload, text=_UNSET):
-    """The current turn of a UserPromptSubmit event must be dropped whole: the user's text is a save
-    refusal or holds a credential, or another string of the event (not the previous reply it may
-    carry, see prev_reply_excluded) holds a credential."""
-    if text is _UNSET:
-        text = event_text(payload)
-    if text is not None and prompt_excluded(text):
+def is_turn_excluded(memory_dir, session_id, turn_id):
+    if turn_id and turn_id.startswith("skip-"):
         return True
-    return payload_has_secrets({k: v for k, v in payload.items() if k not in PREV_REPLY_KEYS})
+    return os.path.exists(_marker_path(memory_dir, session_id, turn_id))
 
 
-def prev_reply_excluded(payload):
-    """The previous reply carried by the event must not be kept: its turn was excluded, or it holds a credential."""
-    if all(payload.get(k) is None for k in PREV_REPLY_KEYS):
-        return False
-    sid = payload.get("session_id") or None
-    return is_marked(sid, read_turn_id(sid)) or any(payload_has_secrets(payload.get(k)) for k in PREV_REPLY_KEYS)
+def record_exclusion(memory_dir, session_id):
+    """Remember on disk that this turn is excluded, so the reply (another process, later) is left out too.
+    Returns {"turn_id", "turn_id_written", "marker_written", "previous_turn_marked", "recorded"}."""
+    previous = read_turn_id(memory_dir, session_id)
+    turn_id = "skip-" + str(uuid.uuid4())
+    info = {"turn_id": turn_id, "turn_id_written": False, "marker_written": False, "previous_turn_marked": False}
+    try:
+        write_turn_id(memory_dir, session_id, turn_id)
+        info["turn_id_written"] = True
+    except OSError:
+        pass
+    target = turn_id if info["turn_id_written"] else previous
+    try:
+        os.makedirs(memory_dir, exist_ok=True)
+        with open(_marker_path(memory_dir, session_id, target), "w", encoding="utf-8"):
+            pass
+        info["marker_written"] = True
+        info["previous_turn_marked"] = not info["turn_id_written"]
+    except OSError:
+        pass
+    info["recorded"] = info["turn_id_written"] or info["marker_written"]
+    return info
 
 
-def without_prev_reply(payload):
-    return {k: v for k, v in payload.items() if k not in PREV_REPLY_KEYS}
+def cleanup_skip_files(memory_dir, days=30):
+    cutoff = time.time() - days * 86400
+    try:
+        names = os.listdir(memory_dir)
+    except OSError:
+        return 0
+    removed = 0
+    for name in names:
+        if not name.startswith("skip_"):
+            continue
+        p = os.path.join(memory_dir, name)
+        try:
+            if os.path.getmtime(p) < cutoff:
+                os.remove(p)
+                removed += 1
+        except OSError:
+            pass
+    return removed

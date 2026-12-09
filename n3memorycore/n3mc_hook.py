@@ -1,4 +1,4 @@
-"""UserPromptSubmit hook entry: write audit.log first, then run `--hook-submit` with the same stdin."""
+"""UserPromptSubmit hook entry: write the audit log first, then run `--hook-submit`."""
 import os as _os
 import sys as _sys
 
@@ -15,78 +15,75 @@ if __name__ == "__main__":
     except Exception:  # noqa: BLE001
         pass
 
-import sys
-
+# UTF-8 on stdin/stdout/stderr (Windows cp932 would turn non-ASCII input into mojibake that is then
+# saved for good). This must run before the first sys.stdin.read().
 for _stream_name in ("stdin", "stdout", "stderr"):
-    _s = getattr(sys, _stream_name, None)
-    if _s is not None and hasattr(_s, 'reconfigure'):
+    _s = getattr(_sys, _stream_name, None)
+    if _s is not None and hasattr(_s, "reconfigure"):
         try:
-            _s.reconfigure(encoding='utf-8')
+            _s.reconfigure(encoding="utf-8")
         except Exception:
             pass
 
-import json
-import os
-import subprocess
-from datetime import datetime, timezone
+import json  # noqa: E402
+import subprocess  # noqa: E402
+import sys  # noqa: E402
+from datetime import datetime, timezone  # noqa: E402
 
-from . import exclusion
-from .paths import AUDIT_LOG, python_cmd
+from . import exclusion  # noqa: E402
+from .paths import AUDIT_LOG, python_cmd  # noqa: E402
 
 HOOK_NAME = "UserPromptSubmit"
-RAW_MAX = 4096
 
 
-def _audit_raw(raw):
-    """The text for audit.log, by the same rule as --hook-submit (exclusion.py): None when the turn is
-    dropped (a save refusal or a credential in the event: the raw text is not recorded); the event
-    without its previous reply when that reply must not be kept; else the raw input as it is."""
+def _write_audit(record):
+    """Append one JSONL record. A failure goes to stderr and never stops the hook."""
     try:
-        payload = json.loads(raw)
-    except ValueError:
-        return raw
-    if not isinstance(payload, dict):
-        return raw
-    if exclusion.current_event_excluded(payload):
-        return None
-    if exclusion.prev_reply_excluded(payload):
-        return json.dumps(exclusion.without_prev_reply(payload), ensure_ascii=False)
-    return raw
-
-
-def _write_audit(raw):
-    """Step 0: the raw input goes to audit.log before anything else."""
-    try:
-        payload = json.loads(raw)
-    except ValueError:
-        payload = {"raw": raw}
-    record = {"ts": datetime.now(timezone.utc).isoformat(timespec="microseconds"), "hook": HOOK_NAME,
-              "raw": raw[:RAW_MAX], "payload": payload}
-    try:
-        os.makedirs(os.path.dirname(AUDIT_LOG), exist_ok=True)
+        folder = _os.path.dirname(AUDIT_LOG)
+        if folder:
+            _os.makedirs(folder, exist_ok=True)
         with open(AUDIT_LOG, "a", encoding="utf-8") as f:
-            # ensure_ascii=True: a lone surrogate (e.g. from a "\ud83d" escape) cannot be encoded as UTF-8
             f.write(json.dumps(record, ensure_ascii=True) + "\n")
     except Exception as e:  # noqa: BLE001
         print(f"N3MC: audit.log could not be written ({type(e).__name__}: {e})", file=sys.stderr)
 
 
-def _run(flag, raw):
-    try:
-        proc = subprocess.run([*python_cmd(), "-m", "n3memorycore.n3memory", flag],
-                              input=raw.encode("utf-8", errors="surrogatepass"), check=False)
-        return proc.returncode
-    except Exception as e:  # noqa: BLE001
-        print(f"N3MC: {flag} could not be run ({type(e).__name__}: {e})", file=sys.stderr)
-        return 1
-
-
 def main():
-    raw = sys.stdin.read()
-    audit = _audit_raw(raw)
-    if audit is not None:
-        _write_audit(audit)
-    return _run("--hook-submit", raw)
+    raw_text = sys.stdin.read()
+    try:
+        event = json.loads(raw_text)
+        payload = event
+    except ValueError:
+        event = None
+        payload = {"raw": raw_text}
+    raw_for_log = raw_text[:4096]
+
+    excluded = False
+    if isinstance(event, dict):
+        try:
+            excluded = exclusion.prompt_excluded(event)
+            if not excluded and "last_assistant_message" in event:
+                lam = event.get("last_assistant_message")
+                if isinstance(lam, str) and exclusion.text_excluded(lam):
+                    # the previous reply is left out of the log (it is also left out of the DB)
+                    payload = {k: v for k, v in event.items() if k != "last_assistant_message"}
+                    raw_for_log = json.dumps(payload, ensure_ascii=True)[:4096]
+        except Exception as e:  # noqa: BLE001
+            print(f"N3MC: exclusion check failed ({type(e).__name__}: {e})", file=sys.stderr)
+
+    if not excluded:
+        _write_audit({
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "hook": HOOK_NAME,
+            "raw": raw_for_log,
+            "payload": payload,
+        })
+
+    proc = subprocess.run(
+        [*python_cmd(), "-m", "n3memorycore.n3memory", "--hook-submit"],
+        input=raw_text.encode("utf-8", "replace"),
+    )
+    return proc.returncode
 
 
 if __name__ == "__main__":

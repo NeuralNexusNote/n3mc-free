@@ -1,45 +1,41 @@
-"""Resolve the data folder (~/.n3mc or $N3MC_HOME) and the paths derived from it.
+"""Locations of the N3MC data folder (outside the repository) and helpers for child processes."""
 
-The code lives in this package; the personal data lives outside the repository.
-"""
 import os
+import sys
+from pathlib import Path
 
 
-def _resolve_home_dir() -> str:
+def _resolve_home() -> str:
     env = os.environ.get("N3MC_HOME")
     if env:
         return os.path.abspath(os.path.expanduser(env))
     return os.path.join(os.path.expanduser("~"), ".n3mc")
 
 
-HOME_DIR = _resolve_home_dir()
+HOME_DIR = _resolve_home()
 MEMORY_DIR = os.path.join(HOME_DIR, ".memory")
-CONFIG_FILE = os.path.join(HOME_DIR, "config.json")
-CONFIG_LOCK = os.path.join(MEMORY_DIR, "config.lock")
 DB_PATH = os.path.join(MEMORY_DIR, "n3memory.db")
 PID_FILE = os.path.join(MEMORY_DIR, "n3mc.pid")
 AUDIT_LOG = os.path.join(MEMORY_DIR, "audit.log")
+CONFIG_FILE = os.path.join(HOME_DIR, "config.json")
+NOTICES_FILE = os.path.join(MEMORY_DIR, "notices.json")
 SERVER_LOG = os.path.join(MEMORY_DIR, "server.log")
 SERVER_START_FAILED = os.path.join(MEMORY_DIR, "server_start_failed")
-NOTICES_FILE = os.path.join(MEMORY_DIR, "notices.json")
 TURN_ID_FILE = os.path.join(MEMORY_DIR, "turn_id.txt")
-VEC_MODEL_FILE = os.path.join(MEMORY_DIR, "vec_model.txt")
-# memory_context.md is no longer written; the constant is kept for the clean-up only.
+# Only used to clean up after v1.3.x, which wrote the search result here.
 CONTEXT_FILE = os.path.join(MEMORY_DIR, "memory_context.md")
-CONTEXT_RETIRED_MARKER = os.path.join(MEMORY_DIR, ".memory_context_retired")
 
 
-def claude_paths(project_dir=None) -> dict:
-    """The project's .claude/ paths, resolved from project_dir (default: the current folder)."""
-    base = os.path.abspath(project_dir if project_dir is not None else os.getcwd())
-    claude_dir = os.path.join(base, ".claude")
-    rules_dir = os.path.join(claude_dir, "rules")
+def claude_paths(project=None):
+    """Project-specific Claude Code paths, resolved from the project folder (default: the cwd)."""
+    base = Path(project) if project else Path(os.getcwd())
+    claude_dir = base / ".claude"
     return {
-        "project": base,
-        "claude_dir": claude_dir,
-        "rules_dir": rules_dir,
-        "behavior_md": os.path.join(rules_dir, "n3mc-behavior.md"),
-        "claude_md": os.path.join(claude_dir, "CLAUDE.md"),
+        "project": str(base),
+        "claude_dir": str(claude_dir),
+        "rules_dir": str(claude_dir / "rules"),
+        "behavior_md": str(claude_dir / "rules" / "n3mc-behavior.md"),
+        "claude_md": str(claude_dir / "CLAUDE.md"),
     }
 
 
@@ -48,7 +44,6 @@ def python_cmd():
     that the child does not put the current folder on sys.path (see the safe-path block at the top of
     the entry modules). -P is left out when this package itself lives in the current folder (a source
     checkout run in place), because the child could then not find the package."""
-    import sys
     cmd = [sys.executable]
     try:
         cwd = os.path.normcase(os.path.abspath(os.getcwd()))
