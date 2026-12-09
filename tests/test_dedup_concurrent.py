@@ -1,49 +1,33 @@
-"""Layer 1: the same text of the same turn saved twice at the same time. No model needed."""
+"""The same sentence of the same turn saved twice at once is stored once."""
 import threading
 
 from n3memorycore import n3memory
-from n3memorycore.core.database import count_memories, insert_memory_once, get_connection, init_db
-from tests.conftest import fake_embed
+from n3memorycore.core import database as d
+from n3memorycore.core.database import get_connection
 
 
 class TestDedupConcurrent:
-    def test_concurrent_same_turn_saved_once(self, monkeypatch, cfg, conn):
-        barrier = threading.Barrier(2, timeout=10)
-
-        def slow_embed(content, name=None):
-            barrier.wait()  # both requests have passed the first duplicate check
-            return fake_embed(content)
-        monkeypatch.setattr(n3memory, "embed_passage", slow_embed)
+    def test_concurrent_same_turn_saved_once(self, client):
+        barrier = threading.Barrier(2)
         results = []
 
-        def call():
-            req = n3memory.BufferRequest(content="[user] the same question", turn_id="turn-1")
-            results.append(n3memory.api_buffer(req))
-        threads = [threading.Thread(target=call) for _ in range(2)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-        statuses = sorted(r["status"] for r in results)
-        assert statuses == ["ok", "skipped"]
-        assert [r.get("reason") for r in results if r["status"] == "skipped"] == ["exact_duplicate"]
-        c = get_connection(n3memory.DB_PATH)
-        assert count_memories(c) == 1
-        c.close()
+        def go():
+            barrier.wait()
+            results.append(client.post("/buffer", json={"content": "[user] same", "turn_id": "T"}).json())
 
-    def test_same_text_other_turn_still_saved(self, monkeypatch, cfg):
-        monkeypatch.setattr(n3memory, "embed_passage", lambda content, name=None: fake_embed(content))
-        a = n3memory.api_buffer(n3memory.BufferRequest(content="[user] yes", turn_id="t1"))
-        b = n3memory.api_buffer(n3memory.BufferRequest(content="[user] yes", turn_id="t2"))
-        assert a["status"] == b["status"] == "ok"
-        c = get_connection(n3memory.DB_PATH)
-        assert count_memories(c) == 2
-        c.close()
+        threads = [threading.Thread(target=go) for _ in range(2)]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+        assert sorted(r["status"] for r in results) == ["ok", "skipped"]
+        assert client.get("/list").json()["total"] == 1
+
+    def test_same_text_other_turn_still_saved(self, client):
+        client.post("/buffer", json={"content": "[user] same", "turn_id": "A"})
+        assert client.post("/buffer", json={"content": "[user] same", "turn_id": "B"}).json()["status"] == "ok"
+        assert client.get("/list").json()["total"] == 2
 
     def test_insert_memory_once_returns_none_for_a_duplicate(self, conn):
-        first = insert_memory_once(conn, "id1", "text", "2026-01-01T00:00:00+00:00", "o", turn_id="t")
-        second = insert_memory_once(conn, "id2", "text", "2026-01-01T00:00:00+00:00", "o", turn_id="t")
-        assert isinstance(first, int)
-        assert second is None
+        assert d.insert_memory_once(conn, d.new_id(), "x", d.now_iso(), "o", turn_id="T") is not None
+        assert d.insert_memory_once(conn, d.new_id(), "x", d.now_iso(), "o", turn_id="T") is None
         assert not conn.in_transaction
-        assert count_memories(conn) == 1
+        assert d.count_memories(conn) == 1

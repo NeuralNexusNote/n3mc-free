@@ -14,6 +14,56 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   to this folder's DB, there is no fallback to it, and the other server is
   never started or stopped. Off by default.
 
+### Fixed
+- **Ordinary requests were dropped as save refusals.** `Don't log anything to stdout in the hook.`,
+  `In the test, do not save it to disk`, `Explain what 'off the record' means`, `オフレコの判定の正規表現を直して`
+  and similar prompts were taken as a request not to save the conversation, so the whole turn was kept neither
+  in the DB nor in `audit.log`. A refusal now has to end as an instruction about this conversation; quoted or
+  discussed words, reported speech and requests about code are saved. The refusal rule is no longer applied to
+  replies (only the credential rule is, as the specification says).
+- **An environment-variable reference was taken as a credential**: `api_key = os.getenv("OPENAI_API_KEY")`
+  dropped the turn. Assignments such as `AWS_SECRET_ACCESS_KEY=…` with a real value are now detected.
+- **A `config.json` written with a BOM (UTF-8) or in UTF-16** — as Windows PowerShell 5.1 writes it — could not
+  be read, so every setting in it was ignored. Both are read now.
+- **Replacing code blocks took time growing with the square of the text** when many opening fences never closed
+  (`"```x\n" * 16000` took about 30 seconds), so a hook could pass its 120-second limit. It is now about linear.
+- **Ordinary code lines were taken as credentials**, so the whole turn (or the whole reply) was kept neither in the
+  DB nor in `audit.log`: `password = input("Password: ")`, `secret = settings.SECRET_KEY`,
+  `api_key = "YOUR_API_KEY"`, `client_secret=client_secret,` and the like (25 of 40 typical lines). A value that is
+  a code expression (a call or subscript, a dotted name, `None)`), equals the key name, is made only of upper-case
+  letters and `_`, or contains Japanese text is no longer secret-looking. The price: a password shaped like a code
+  expression (`foo(1)`, `abc.def`) is recorded. A type name alone such as `secret_key: SecretStr` is still taken
+  as a credential (it cannot be told from a real value).
+- **More credentials are detected**: Slack (`xoxb-…` and the like) and GitLab (`glpat-…`) tokens, a password in a
+  URL (`postgres://app:S3cretPw9@db.example.com/app`), and assignments to `token` or a name that ends in `token`
+  (`GITHUB_TOKEN=…`; not `max_tokens`). A password inside a sentence (`my password is …`) is still not detected.
+- **Save refusals**: `ログは記録しないで、標準出力に出して` is no longer a refusal; `今の内容はメモリに残さないで`,
+  `以降の会話は記録不要です`, `これは記憶に入れないでください` and `この件は内緒にして、保存もしないで` now are.
+- **A very long message could pass the hook's 120-second limit** (one chunk is embedded at a time, about 0.19
+  seconds each), and the chunks not yet saved were kept only in `audit.log`. After 60 seconds the hooks now write
+  the remaining chunks straight to the DB without an embedding; the per-turn repair adds the vectors later.
+- **A reply was saved twice when the session's turn_id file was missing** (removed by the 30-day clean-up, for
+  example): the next prompt read the reply from the transcript and saved it again under a new turn_id. It is now
+  skipped when the same session already holds it.
+- **The reply of a refused turn could still be kept.** Attached to the next prompt as `last_assistant_message`,
+  it was written to `audit.log` (only a credential in a string was checked there); and when the refused turn's
+  turn_id file could not be written, the next prompt saved that reply to the DB. The entry points and the
+  completion now use one rule: the reply is left out when its turn is excluded (also the empty turn_id) or when
+  its text holds a credential.
+- Search (code only, not in the spec): a question of 1 or 2 terms (`9464`) could never meet `kw_only_min_terms`
+  3, so a record that holds the term was only a weak match; such a question now needs all of its terms (the fix of
+  1.9.4, put back). The retrieval benchmark is unchanged.
+- Search (code only, not in the spec): `top_matches_session_max` (2), described in the README since 1.9.4, was
+  missing from the code; it is back. New settings: `cross_lang_margin` (0.01; the closest record in the other
+  language is taken only when it is ahead of the next one), `cross_lang_vector_only` (true; a record in the other
+  language is scored by the vector alone), `kw_coverage_power` (0.5; the keyword score of a vector match is
+  weighed by the share of the question's terms it holds), `version_short_sim` / `version_prefix_chars` (0.92 / 6;
+  short replies that restate the same subject count as versions, newest first). On the retrieval benchmark the
+  first place for questions asked in the other language went from 4 to 7 of 10, the newest version came first
+  in 4 of 4 (was 2), and unanswerable questions with a Top match went from 10 to 8 of 15 (unrelated ones from 2
+  to 0). On a second set of questions written separately, the newest version came first in 1 of 3 (was 0),
+  one question asked in the other language was no longer found, and the other results did not change.
+
 ### Removed
 - **The CPU cross-encoder rerank (specification §5, step 5b) and the judgement that gives no Top matches for a
   fact question that no stored record answers (step 6b) are removed.** The rerank model

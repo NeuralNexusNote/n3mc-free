@@ -1,4 +1,4 @@
-"""Stop hook entry: write audit.log first, then `--save-claude-turn` (same stdin) and `--stop`."""
+"""Stop hook entry: write the audit log first, then `--save-claude-turn` and `--stop`."""
 import os as _os
 import sys as _sys
 
@@ -15,75 +15,77 @@ if __name__ == "__main__":
     except Exception:  # noqa: BLE001
         pass
 
-import sys
-
+# UTF-8 on stdin/stdout/stderr, before the first sys.stdin.read() (see n3mc_hook.py).
 for _stream_name in ("stdin", "stdout", "stderr"):
-    _s = getattr(sys, _stream_name, None)
-    if _s is not None and hasattr(_s, 'reconfigure'):
+    _s = getattr(_sys, _stream_name, None)
+    if _s is not None and hasattr(_s, "reconfigure"):
         try:
-            _s.reconfigure(encoding='utf-8')
+            _s.reconfigure(encoding="utf-8")
         except Exception:
             pass
 
-import json
-import os
-import subprocess
-from datetime import datetime, timezone
+import json  # noqa: E402
+import subprocess  # noqa: E402
+import sys  # noqa: E402
+from datetime import datetime, timezone  # noqa: E402
 
-from . import exclusion
-from .paths import AUDIT_LOG, python_cmd
+from . import exclusion  # noqa: E402
+from .paths import AUDIT_LOG, python_cmd  # noqa: E402
 
 HOOK_NAME = "Stop"
-RAW_MAX = 4096
 
 
-def _excluded(raw):
-    """A reply that carries a credential, or whose turn was refused by the user: no audit line."""
+def _write_audit(record):
     try:
-        payload = json.loads(raw)
-    except ValueError:
-        return False
-    if not isinstance(payload, dict):
-        return False
-    return (exclusion.is_marked(payload.get("session_id") or None,
-                                exclusion.read_turn_id(payload.get("session_id") or None))
-            or exclusion.payload_has_secrets(payload))
-
-
-def _write_audit(raw):
-    """Step 0: the raw input goes to audit.log before anything else."""
-    try:
-        payload = json.loads(raw)
-    except ValueError:
-        payload = {"raw": raw}
-    record = {"ts": datetime.now(timezone.utc).isoformat(timespec="microseconds"), "hook": HOOK_NAME,
-              "raw": raw[:RAW_MAX], "payload": payload}
-    try:
-        os.makedirs(os.path.dirname(AUDIT_LOG), exist_ok=True)
+        folder = _os.path.dirname(AUDIT_LOG)
+        if folder:
+            _os.makedirs(folder, exist_ok=True)
         with open(AUDIT_LOG, "a", encoding="utf-8") as f:
-            # ensure_ascii=True: a lone surrogate (e.g. from a "\ud83d" escape) cannot be encoded as UTF-8
             f.write(json.dumps(record, ensure_ascii=True) + "\n")
     except Exception as e:  # noqa: BLE001
         print(f"N3MC: audit.log could not be written ({type(e).__name__}: {e})", file=sys.stderr)
 
 
-def _run(flag, raw=None):
-    try:
-        proc = subprocess.run([*python_cmd(), "-m", "n3memorycore.n3memory", flag],
-                              input=(raw.encode("utf-8", errors="surrogatepass") if raw is not None else b""),
-                              check=False)
-        return proc.returncode
-    except Exception as e:  # noqa: BLE001
-        print(f"N3MC: {flag} could not be run ({type(e).__name__}: {e})", file=sys.stderr)
-        return 1
+def _reply_excluded(event):
+    """The reply of an excluded turn, or a reply that holds a credential, is left out of everything."""
+    if not isinstance(event, dict):
+        return False
+    return exclusion.reply_excluded(_os.path.dirname(AUDIT_LOG), event.get("session_id") or "",
+                                    event.get("last_assistant_message"))
 
 
 def main():
-    raw = sys.stdin.read()
-    if not _excluded(raw):
-        _write_audit(raw)
-    rc = _run("--save-claude-turn", raw)
-    _run("--stop")
+    raw_text = sys.stdin.read()
+    try:
+        event = json.loads(raw_text)
+        payload = event
+    except ValueError:
+        event = None
+        payload = {"raw": raw_text}
+
+    try:
+        excluded = _reply_excluded(event)
+    except Exception as e:  # noqa: BLE001
+        print(f"N3MC: exclusion check failed ({type(e).__name__}: {e})", file=sys.stderr)
+        excluded = False
+
+    rc = 0
+    if not excluded:
+        _write_audit({
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "hook": HOOK_NAME,
+            "raw": raw_text[:4096],
+            "payload": payload,
+        })
+        proc = subprocess.run(
+            [*python_cmd(), "-m", "n3memorycore.n3memory", "--save-claude-turn"],
+            input=raw_text.encode("utf-8", "replace"),
+        )
+        rc = proc.returncode
+    subprocess.run(
+        [*python_cmd(), "-m", "n3memorycore.n3memory", "--stop"],
+        stdin=subprocess.DEVNULL,
+    )
     return rc
 
 

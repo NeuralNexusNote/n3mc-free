@@ -399,8 +399,12 @@ cat ~/.n3mc/.memory/audit.log | tail -3
 | `top_matches_session_max` | 2 | Top matches のうち、今のセッション(すでに Claude の文脈にある)の記録の上限。残りはほかのセッションの記録で、足りずに空いた枠は今のセッションの記録で埋める |
 | `cross_lang_min_cos` | 0.80 | 質問と違う言語の記録のうち、最も近いものを Top matches に入れられる |
 | `semantic_rescue_min_cos` / `semantic_rescue_margin` | 0.80 / 0.02 | 最も近い往復が、ほかよりはっきり近いときは Top matches に入れる |
+| `cross_lang_margin` | 0.01 | 質問と違う言語の記録は、次に近い記録よりこの値だけ近いときに採る |
+| `cross_lang_vector_only` | true | 質問と違う言語の記録は、ベクトルの点だけで評価する(キーワードは言語をまたいで一致しないため) |
+| `kw_coverage_power` | 0.5 | ベクトルでも一致した記録のキーワードの点に、質問の語を含む割合で重みを付ける |
+| `version_short_sim` / `version_prefix_chars` | 0.92 / 6 | 同じ主題を言い直した短い返答(質問の語を含む同じ書き出し)を版とみなし、新しいほうを先にする |
 
-指示書どおりの検索にするには、`vector_min_cos` を 0.85、`fts_stopwords` を false、ほかの設定を 0 にします。前の版が書いた `config.json` では、`vector_min_cos` は書いてある値のままです。
+指示書どおりの検索にするには、`vector_min_cos` を 0.85、`fts_stopwords` と `cross_lang_vector_only` を false、ほかの設定を 0 にします。前の版が書いた `config.json` では、`vector_min_cos` は書いてある値のままです。
 
 同じ文を 2 回差し込まない設定(`pair_dedupe_enabled`)は、指示書にあります。
 

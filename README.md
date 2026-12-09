@@ -402,8 +402,12 @@ This code also turns on search settings that are **not in the specification**. T
 | `top_matches_session_max` | 2 | At most this many Top matches from the current session (already in Claude's context) while other sessions have matches; slots left free go back to the current session |
 | `cross_lang_min_cos` | 0.80 | The closest record in the other language can be a Top match |
 | `semantic_rescue_min_cos` / `semantic_rescue_margin` | 0.80 / 0.02 | The closest exchange can be a Top match when it is clearly ahead of the others |
+| `cross_lang_margin` | 0.01 | The closest record in the other language is taken only when it is ahead of the next one by this much |
+| `cross_lang_vector_only` | true | A record in the other language is scored by the vector alone (keywords cannot match across languages) |
+| `kw_coverage_power` | 0.5 | The keyword score of a vector match is weighed by the share of the question's terms that the record holds |
+| `version_short_sim` / `version_prefix_chars` | 0.92 / 6 | Short replies that restate the same subject (the same opening, holding a word of the question) count as versions, and the newer one comes first |
 
-To get the specification's search, write `vector_min_cos` 0.85, `fts_stopwords` false and 0 for the other settings. A `config.json` written by an older version keeps its own `vector_min_cos`.
+To get the specification's search, write `vector_min_cos` 0.85, `fts_stopwords` and `cross_lang_vector_only` false, and 0 for the other settings. A `config.json` written by an older version keeps its own `vector_min_cos`.
 
 The specification includes the setting that does not inject the same text twice (`pair_dedupe_enabled`).
 

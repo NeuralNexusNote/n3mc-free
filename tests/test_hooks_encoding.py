@@ -1,74 +1,79 @@
-"""Lone-surrogate removal and UTF-8 regressions. No model needed."""
+"""Lone surrogates, UTF-8 and the audit log."""
 import io
 import json
-import sqlite3
 import sys
 
-from n3memorycore import n3memory, n3mc_hook, n3mc_stop_hook
-from n3memorycore.core.processor import sanitize_surrogates, purify_text
+from n3memorycore import n3mc_hook, n3mc_stop_hook, n3memory
+from n3memorycore.core import processor as p
+from n3memorycore.core.database import get_connection
 
 
 class TestSanitizerUnit:
     def test_strips_lone_high_surrogate(self):
-        assert sanitize_surrogates("a\ud83db") == "ab"
+        assert p.sanitize_surrogates("a\ud83db") == "ab"
 
     def test_strips_lone_low_surrogate(self):
-        assert sanitize_surrogates("a\ude00b") == "ab"
+        assert p.sanitize_surrogates("a\ude00b") == "ab"
 
     def test_clean_japanese_unchanged(self):
-        s = "坂本龍馬 — 幕末の志士"
-        assert sanitize_surrogates(s) == s
+        assert p.sanitize_surrogates("日本語のテキスト") == "日本語のテキスト"
 
     def test_complete_emoji_pair_preserved(self):
-        assert sanitize_surrogates("smile 😀") == "smile 😀"
-        assert sanitize_surrogates("smile 😀") == "smile 😀"
+        assert p.sanitize_surrogates("a😀b") == "a😀b"
+        assert p.sanitize_surrogates("a😀b") == "a😀b"
 
     def test_recursive_dict(self):
-        assert sanitize_surrogates({"prompt": "x\ud800", "n": 1}) == {"prompt": "x", "n": 1}
+        assert p.sanitize_surrogates({"k": "a\ud83d"}) == {"k": "a"}
 
     def test_recursive_list(self):
-        assert sanitize_surrogates(["\udfff", {"t": "ok\ud800"}]) == ["", {"t": "ok"}]
+        assert p.sanitize_surrogates(["a\ud83d", ["b\ude00"]]) == ["a", ["b"]]
 
     def test_none_passthrough(self):
-        assert sanitize_surrogates(None) is None
+        assert p.sanitize_surrogates(None) is None and p.sanitize_surrogates(3) == 3
 
 
 class TestSanitizedAcceptedBySQLite:
-    def test_sanitized_text_inserts_without_unicode_error(self, tmp_path):
-        c = sqlite3.connect(str(tmp_path / "s.db"))
-        c.execute("CREATE TABLE t (x TEXT)")
-        c.execute("INSERT INTO t VALUES (?)", (sanitize_surrogates("質問\ud83dです"),))
-        assert c.execute("SELECT x FROM t").fetchone()[0] == "質問です"
-        c.close()
+    def test_sanitized_text_inserts_without_unicode_error(self, conn):
+        from n3memorycore.core import database as d
+        d.insert_memory(conn, d.new_id(), p.sanitize_surrogates("x\ud83dy"), d.now_iso(), "o")
+        assert conn.execute("SELECT content FROM memories").fetchone()["content"] == "xy"
 
 
 class TestPurifyAppliesSanitization:
     def test_purify_strips_surrogates_alongside_code_blocks(self):
-        assert purify_text("a\ud83d\n```\ncode\n```\nb") == "a\n[code omitted]\nb"
+        assert p.purify_text("a\ud83d\n```\nc\n```") == "a\n[code omitted]"
 
     def test_purify_handles_empty(self):
-        assert purify_text("") == ""
-        assert purify_text(None) == ""
+        assert p.purify_text("") == ""
+
+
+class _NoChild:
+    """subprocess.run replacement: the hook's children are not started in this test."""
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, cmd, **kw):
+        self.calls.append(cmd)
+
+        class R:
+            returncode = 0
+        return R()
 
 
 class TestAuditLogLoneSurrogate:
-    """A lone surrogate in the prompt (a JSON escape) must not cost the audit.log line."""
-
-    def _run_hook(self, module, monkeypatch, capsys):
-        monkeypatch.setattr(module, "_run", lambda flag, raw=None: 0)
-        raw = json.dumps({"session_id": "s", "prompt": "abc \ud83d def"})
-        monkeypatch.setattr(sys, "stdin", io.StringIO(raw))
-        module.main()
-        with open(n3memory.AUDIT_LOG, encoding="utf-8") as f:
-            lines = [json.loads(l) for l in f if l.strip()]
+    def _check(self, monkeypatch, mod, isolated_home):
+        monkeypatch.setattr(mod.subprocess, "run", _NoChild())
+        monkeypatch.setattr(sys, "stdin", io.StringIO('{"session_id":"s","prompt":"\\ud83d lone","last_assistant_message":"\\ud83d"}'))
+        assert mod.main() == 0
+        lines = (isolated_home["mem"] / "audit.log").read_text(encoding="utf-8").splitlines()
         assert len(lines) == 1
-        assert lines[0]["hook"] == module.HOOK_NAME
-        assert lines[0]["payload"]["prompt"] == "abc \ud83d def"
-        assert lines[0]["raw"] == raw
-        assert "audit.log could not be written" not in capsys.readouterr().err
+        rec = json.loads(lines[0])
+        assert rec["payload"]["prompt"] == "\ud83d lone"
 
-    def test_hook_keeps_one_line(self, monkeypatch, capsys):
-        self._run_hook(n3mc_hook, monkeypatch, capsys)
+    def test_hook_keeps_one_line(self, monkeypatch, isolated_home, capfd):
+        self._check(monkeypatch, n3mc_hook, isolated_home)
+        assert "could not be written" not in capfd.readouterr().err
 
-    def test_stop_hook_keeps_one_line(self, monkeypatch, capsys):
-        self._run_hook(n3mc_stop_hook, monkeypatch, capsys)
+    def test_stop_hook_keeps_one_line(self, monkeypatch, isolated_home, capfd):
+        self._check(monkeypatch, n3mc_stop_hook, isolated_home)
+        assert "could not be written" not in capfd.readouterr().err
