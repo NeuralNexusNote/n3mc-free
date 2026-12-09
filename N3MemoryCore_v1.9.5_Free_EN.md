@@ -1820,6 +1820,13 @@ After implementation is complete, autonomously resolve the following tests and r
 
 ---
 
+## Tests and completion criteria
+
+- After changing code, run the tests that cover the changed parts. When verification of the whole of §7 is requested, run everything up to the regression tests in temporary data folders and the real-model tests (`TestEmbedding`, `test_api.py`).
+- When a test fails, investigate the cause, fix it within the scope of the request, and run it again. Wait for a running test until it gives its result.
+- The work is complete when every required test passes. Skipped tests, expected failures and tests not run are not counted as passed.
+- The final report states the commands actually run, the numbers passed, failed and not run, and where the logs are. When something cannot be run because of the environment, it lists the unfinished items and the concrete reason.
+
 ## 7. Automated Tests (pytest)
 
 > **Purpose**: Supplement the manual Evidence Report with repeatable, automated regression tests. Run with `python -m pytest tests/ -v` from the project root.
