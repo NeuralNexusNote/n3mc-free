@@ -28,7 +28,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Docs
 - README (EN / JP): the requirements now list the Claude Code plan and the generation effort of Method A — about
   9,000 lines of Python with the tests, which takes time and consumes a lot of usage (tokens). No change to the code.
-- README (EN / JP): the setup time is now "about 30 minutes to 1 hour" (a measured run took about 36 minutes), and the Requirements and "About this project" sections come right after the disclaimer, before "How It Works".
+- README (EN / JP): the setup time is now "about 30 minutes to 1 hour", and the Requirements and "About this project" sections come right after the disclaimer, before "How It Works".
 - README (EN / JP): the top now gives what a reader needs before deciding — who it is for, what you get, what you do,
   what it costs, where the memory lives, when it is not a fit, and the license — followed by the shortest way to
   start. A table for choosing among the N3MemoryCore products is added. The comparison with Lite names generation
