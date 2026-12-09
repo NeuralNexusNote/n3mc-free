@@ -477,9 +477,30 @@ CLI は `/health` の応答を次のように判定する（`_health_decision(he
 - `--repair` は何もせずに戻り、理由を stderr に 1 行出す。`/repair` も送らない。
 - `--list`・`--recall-thread`・`--show-turn` はもともと自分の DB を直接読むので、そのまま動く。
 
+#### 同じ PC のほかの N3MC のサーバーにつなぐ(任意)
+
+既定では、このフォルダは自分の記憶を持つ(**単独の形**)。同じ PC ですでに動いているほかの N3MC Free または Pro(SQLite)の記憶を共有したいとき(ほかの AI エージェント用の版を含む)は、`config.json` に 2 つのキーを両方書く:
+
+```json
+  "connect_server_port":  18521,
+  "connect_server_root":  "C:/Users/<you>/.n3mc-pro"
+```
+
+`connect_server_port` はつなぎ先の `server_port`(1〜65535 の整数。真偽値は不可)、`connect_server_root` はつなぎ先のデータフォルダ(その `HOME_DIR`)の絶対パス。既定はどちらも `null`。この 2 つは `_config_value_ok` ではなく、ここで確かめる。
+
+- **どちらの形か**: 両方 `null` → 単独の形。両方が正しい値で、root がこのフォルダ自身の `HOME_DIR` でない → **つなぐ形**。それ以外(片方だけ、型の違い、相対パス、自分自身の root)→ 単独の形のまま、知らせ `connection_incomplete`(「connect_server_port and connect_server_root must both be set to valid values to share another N3MC server's memory. This folder keeps its own memory until then.」)を出す。両方が正しい値になるか、両方 `null` になったら知らせを消す。
+- **毎回つなぎ先を確かめる**: 検索と保存の前に毎回、`http://127.0.0.1:<connect_server_port>` に `GET /health` を送り(プロキシを通さない、`Host: 127.0.0.1:<connect_server_port>`、5 秒)、`root` と `connect_server_root` を `os.path.normcase(os.path.abspath(...))` でそろえて比べる。`code_version` は比べない。つなぐのは `127.0.0.1` だけ。
+- **検索と保存**: フックと `--search` は普段の `POST /search` の本文を、フックと `--buffer` は普段の `POST /buffer` の本文を、つなぎ先に送る。保存には、この製品の `agent_name`、フックの `session_id` と `turn_id`、このフォルダの `local_id` を付ける。`owner_id` は送らず、つなぎ先の持ち主を使わせる。結果はつなぎ先の順位付けと設定で決まり、このフォルダの検索の設定は使わない。
+- **プロジェクト**: フックにプロジェクトのフォルダがあるときは、保存で `project` も送る。値は、そのフォルダの Git の最上位のフォルダ名(`git rev-parse --show-toplevel`、2 秒まで)、Git のリポジトリの中でなければそのフォルダ自身の名前。プロジェクトのフォルダがないときは送らない。Pro のつなぎ先は記録し、Free のつなぎ先は使わない。このフォルダの DB には記録しない。
+- **このフォルダの DB には何も入れない**: つなぐ形では、保存をこのフォルダの DB に書かない。フックはこのフォルダのサーバーを起動しない。`audit.log` は普段どおりこのフォルダに書く(§5.1)。
+- **つなぎ先が使えないとき**(応答がない、エラー、`root` が違う): 検索も保存もせず、このフォルダの DB にも書かない。知らせ `shared_server_unavailable`(「The N3MC server set in connect_server_port/connect_server_root (<root>, port <port>) is not answering or belongs to another folder. This turn was neither searched nor saved; it is kept only in audit.log.」)を出し、理由を 1 行 stderr に出し、検索の結果の代わりに `# Recalled Memory Context\n\n_(memory search unavailable: the connected N3MC server is not available)_\n` を出す。そのターンの文は `audit.log` に残る。
+- **つなぎ先を管理しない**: つなぎ先を起動・停止・再起動・置き換えしない。`/shutdown`・`/repair`・`/reembed` も送らない。`--repair`・`--reembed` は、このフォルダの DB だけを扱うので、つなぐ形では `This command works on this folder's own memory; it is not available while connect_server_port and connect_server_root are set.` を stderr に出して終了 1 にする。`--list`・`--show-turn`・`--recall-thread` は、このフォルダの DB を読むまま。共有している記録を読む・管理するときは、つなぎ先の製品のコマンドを、そのデータフォルダを指定して使う。
+- **自動では写さない**: このフォルダとつなぎ先のあいだで、記録を写したり移したりしない。前の記録を移すときは、受け取る側の製品の取り込みや移行のコマンドを使う(Free 自身にはない。受け取る側がどの ID を残すかを確かめる)。
+- **バックアップ**: つなぎ先はつなぎ先の手順で、このフォルダの `audit.log` は別に取る。
+
 #### 知らせ（`_notify`）
 
-人が何かをする必要がある知らせ（`stale_server`、`port_conflict`、`server_start_failed`、`config_unreadable`、`config_type`、`db_corrupt`、`embed_model_mismatch`、`save_failed`、`behavior_md_edited:<hash>`）は `_notify(key, message)` で出す:
+人が何かをする必要がある知らせ（`stale_server`、`port_conflict`、`connection_incomplete`、`shared_server_unavailable`、`server_start_failed`、`config_unreadable`、`config_type`、`db_corrupt`、`embed_model_mismatch`、`save_failed`、`behavior_md_edited:<hash>`）は `_notify(key, message)` で出す:
 
 1. stderr に出す。
 2. `audit.log` に `{"ts", "hook": "notice", "key", "message"}` を記録する（同じ key・同じ文面は 1 回だけ）。
@@ -528,6 +549,8 @@ PRAGMA wal_autocheckpoint = 1000;
   "local_id":             "<UUIDv4 自動生成>",
   "bind_host":            "127.0.0.1",
   "server_port":          18520,
+  "connect_server_port":  null,
+  "connect_server_root":  null,
   "embed_model":          "intfloat/multilingual-e5-base",
   "half_life_days":       90,
   "bm25_min_threshold":   0.1,
@@ -923,13 +946,14 @@ db_path = base_dir + "\\data\\memory.db" # NG
 
 - **両方に当たるとき**（型の違う値か範囲の外の値があり、ID や既定のキーも足りない）: 最後の行のとおり足りないキーを足して保存し、違う値はファイルにそのまま残す（既定値で置き換えない）。その項目だけは既定値を使い、知らせ `config_type` は残る。
 
-- 型の確認（`_config_value_ok(key, value)`）: 既定値が真偽値なら真偽値だけ、文字列なら文字列だけを受け付ける。数値は下の表に従う（真偽値は数値として扱わない）。既定値が `None` の項目（`owner_id`・`local_id`）と、既定値にない項目は確かめない。
+- 型の確認（`_config_value_ok(key, value)`）: 既定値が真偽値なら真偽値だけ、文字列なら文字列だけを受け付ける。数値は下の表に従う（真偽値は数値として扱わない）。既定値が `None` の項目（`owner_id`・`local_id`・`connect_server_port`・`connect_server_root`）と、既定値にない項目は確かめない。
 
 **許される値**:
 
 | キー | 型 | 許される範囲 |
 |---|---|---|
 | `server_port` | 整数 | 1〜65535 |
+| `connect_server_port`、`connect_server_root` | 整数・絶対パス、または `null` | §3「同じ PC のほかの N3MC のサーバーにつなぐ」で確かめる |
 | `search_result_limit` | 整数 | 1〜1365 |
 | `pair_top_n`, `pair_max_chars`, `search_query_max_chars`, `version_min_chars` | 整数 | ≥ 1 |
 | `min_results` | 整数 | ≥ 0 |
@@ -1999,6 +2023,17 @@ python -m pytest tests/ -v
 |---|---|
 | `TestChunkLimit` | どのチャンクも `max_chars` を超えない（段落と文の経路、`max_chars` が 400 と小さい値、日本語の文）。`chunk_text('x' * 10 + '\n\n' + 'y' * 400)` は 410 個の文字（`x` と `y`）をすべて残し、400 字以下のチャンクを返す |
 | `TestWindowsHookPaths` | `is_own_hook` は、引用符なしで `\` 区切りの `C:\Tools\n3mc-hook.exe` と `C:\Tools\n3mc-stop-hook.exe` を自分のフックと認識し、`--init` はそのエントリを足さずに置き換える |
+
+### つなぐ形: `test_connected_mode.py`（モデル不要）
+
+つなぎ先は、`/health` が一時フォルダを `root` として返す偽の HTTP サーバー(または `TestClient` のアプリ)にする。本物の N3MC のサーバーと本物のデータフォルダは使わない。
+
+| テストクラス | テスト | 確かめること |
+|---|---|---|
+| `TestConnectConfig` | `default_is_standalone`、`one_key_only_is_standalone_with_notice`、`invalid_values_are_standalone_with_notice`、`own_root_is_standalone_with_notice`、`notice_cleared_when_valid` | 形の決まり方と `connection_incomplete` |
+| `TestConnectedSaveSearch` | `search_and_save_go_to_target`、`save_body_has_ids_without_owner`、`own_db_not_written`、`audit_log_still_written` | 別の一時フォルダの偽のつなぎ先に対し、フックと CLI が `/search` と `/buffer` を送ること。`agent_name`・`session_id`・`turn_id`・`local_id` を付け、`owner_id` を付けないこと。このフォルダの DB に行が入らないこと |
+| `TestConnectedUnavailable` | `no_answer_no_fallback`、`root_mismatch_no_fallback` | 検索も保存もしない、このフォルダの DB に行が入らない、知らせ `shared_server_unavailable`、`memory search unavailable` の行、ターンが `audit.log` に残る |
+| `TestConnectedNoManagement` | `never_starts_or_stops_target`、`local_commands_refused` | 偽のつなぎ先に `/shutdown`・`/repair`・`/reembed` が届かない。断るコマンドは §3 の文で終了 1 |
 
 ### 安全なインポートパス: `test_safe_path.py`（モデル不要）
 

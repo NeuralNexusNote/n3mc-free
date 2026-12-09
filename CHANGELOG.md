@@ -6,6 +6,14 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [1.9.5] - Unreleased
 
+### Added
+- **Optional connection to another N3MC server on the same PC**: with
+  `connect_server_port` and `connect_server_root` in `config.json`, searches
+  and saves go to another N3MC Free or Pro server (for example the edition
+  for another AI agent) after its data folder is checked. Nothing is written
+  to this folder's DB, there is no fallback to it, and the other server is
+  never started or stopped. Off by default.
+
 ### Removed
 - **The CPU cross-encoder rerank (specification §5, step 5b) and the judgement that gives no Top matches for a
   fact question that no stored record answers (step 6b) are removed.** The rerank model

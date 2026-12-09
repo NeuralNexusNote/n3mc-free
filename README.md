@@ -407,6 +407,20 @@ To get the specification's search, write `vector_min_cos` 0.85, `fts_stopwords` 
 
 The specification includes the setting that does not inject the same text twice (`pair_dedupe_enabled`).
 
+### Sharing memory with another N3MC on the same PC (optional)
+
+If you already use another N3MC Free or Pro on this PC — for example the edition for another AI agent — this one can save to and search that memory instead of keeping its own. Write the other server's port and the absolute path of its data folder in `~/.n3mc/config.json`:
+
+```json
+  "connect_server_port": 18521,
+  "connect_server_root": "C:/Users/<you>/.n3mc-pro"
+```
+
+- Before each search and save, it checks that the server on that port really uses that data folder. If it does not, or the server is not running, the turn is neither searched nor saved and a notice tells you; the text stays in this folder's `audit.log`. It never falls back to its own memory, and never starts or stops the other server.
+- Records are not copied between the two memories. Commands that work on this folder's own memory (such as `--repair`) are refused while connected.
+- Back up the other memory with its own procedure.
+- To go back to this folder's own memory, set both values to `null`.
+
 ### Backup and restore
 
 To migrate memories to another environment or keep a safe backup, save these 2 files
