@@ -53,6 +53,7 @@ DEFAULT_CONFIG = {
     "reply_sim_span": 0.15,
     "weak_related_bonus": 0.025,
     "pair_dedupe_enabled": True,
+    "context_max_chars": 9500,
 }
 
 
@@ -672,12 +673,16 @@ def _hit_heading(n, r):
     return head
 
 
-def render_memory_context(query, data, notices=None, dedupe_pairs=False):
-    results = data.get("results", [])
-    pairs = data.get("pairs", {}) or {}
-    omitted = data.get("pairs_omitted", {}) or {}
-    strong = [r for r in results if not r.get("weak")]
-    weak = [r for r in results if r.get("weak")]
+CONTEXT_CUT_LINE = "_(cut here to keep this block within the context limit.)_"
+QUERY_LINE_MAX_CHARS = 2000
+
+
+def context_size(text):
+    """UTF-16 code units plus one per newline (a Windows pipe may turn LF into CR LF)."""
+    return len(text.encode("utf-16-le")) // 2 + text.count("\n")
+
+
+def _render_block(query, strong, weak, pairs, omitted, results, notices, dedupe_pairs, n_dropped=0, drop_pairs=0):
     out = ["# Recalled Memory Context", f"Search query: {query}", ""]
     out.extend(_notice_lines(notices))
     shown = {}
@@ -693,6 +698,9 @@ def render_memory_context(query, data, notices=None, dedupe_pairs=False):
             out.append(_hit_heading(n, r))
             out.append(r["content"])
             out.append("")
+        if n_dropped:
+            out.append(f"_({n_dropped} lower-ranked match(es) omitted to keep this block within the context limit.)_")
+            out.append("")
     else:
         out.append(NO_RESULTS)
         out.append("")
@@ -705,6 +713,8 @@ def render_memory_context(query, data, notices=None, dedupe_pairs=False):
             out.append(r["content"])
             out.append("")
     turn_ids = list(pairs) + [t for t in omitted if t not in pairs]
+    if drop_pairs:
+        turn_ids = turn_ids[:max(0, len(turn_ids) - drop_pairs)]
     if turn_ids:
         out.append("## Previous matching Q-A exchanges (supplementary context)")
         out.append("")
@@ -727,3 +737,66 @@ def render_memory_context(query, data, notices=None, dedupe_pairs=False):
                 )
             out.append("")
     return "\n".join(out).rstrip("\n") + "\n"
+
+
+def _fit_prefix(text, budget):
+    """The longest prefix of text whose context_size is at most budget."""
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if context_size(text[:mid]) <= budget:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo]
+
+
+def render_memory_context(query, data, notices=None, dedupe_pairs=False, max_chars=None):
+    """The `# Recalled Memory Context` text. With max_chars (the hook), it is shortened until
+    context_size(text) + 2 <= max_chars: lowest-ranked Top matches (keeping 3), then the last Q-A
+    exchanges, then the query line, then the text itself is cut."""
+    results = data.get("results", [])
+    pairs = data.get("pairs", {}) or {}
+    omitted = data.get("pairs_omitted", {}) or {}
+    strong = [r for r in results if not r.get("weak")]
+    weak = [r for r in results if r.get("weak")]
+    q = query
+    if max_chars is None:
+        return _render_block(q, strong, weak, pairs, omitted, results, notices, dedupe_pairs)
+    if len(q) > QUERY_LINE_MAX_CHARS:
+        q = q[:QUERY_LINE_MAX_CHARS] + "…"
+
+    def fits(text):
+        return context_size(text) + 2 <= max_chars
+
+    kept, dropped = list(strong), 0
+    text = _render_block(q, kept, weak, pairs, omitted, results, notices, dedupe_pairs)
+    if fits(text):
+        return text
+    while len(kept) > 3:
+        kept.pop()
+        dropped += 1
+        text = _render_block(q, kept, weak, pairs, omitted, results, notices, dedupe_pairs, n_dropped=dropped)
+        if fits(text):
+            return text
+    for k in range(1, len(pairs) + len([t for t in omitted if t not in pairs]) + 1):
+        text = _render_block(q, kept, weak, pairs, omitted, results, notices, dedupe_pairs, n_dropped=dropped, drop_pairs=k)
+        if fits(text):
+            return text
+    base = _render_block(q, kept, weak, pairs, omitted, results, notices, dedupe_pairs, n_dropped=dropped,
+                         drop_pairs=len(pairs) + len([t for t in omitted if t not in pairs]))
+    # shorten the query line: the longest prefix of the query plus "…" that makes the whole block fit
+    lo, hi, best = 0, len(q), None
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        trial = _render_block(q[:mid] + "…", kept, weak, pairs, omitted, results, notices, dedupe_pairs, n_dropped=dropped,
+                              drop_pairs=len(pairs) + len([t for t in omitted if t not in pairs]))
+        if fits(trial):
+            best, lo = trial, mid + 1
+        else:
+            hi = mid - 1
+    if best is not None and len(q) > 0:
+        return best
+    tail = "\n\n" + CONTEXT_CUT_LINE + "\n"
+    head = _fit_prefix(base.rstrip(), max_chars - 2 - context_size(tail))
+    return head.rstrip() + tail

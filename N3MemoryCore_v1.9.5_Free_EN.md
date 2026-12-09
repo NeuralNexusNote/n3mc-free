@@ -570,7 +570,8 @@ Complete `config.json` schema (auto-initialize any missing fields with the defau
   "reply_sim_floor":      0.80,
   "reply_sim_span":       0.15,
   "weak_related_bonus":   0.025,
-  "pair_dedupe_enabled":  true
+  "pair_dedupe_enabled":  true,
+  "context_max_chars":    9500
 }
 ```
 
@@ -586,6 +587,7 @@ Complete `config.json` schema (auto-initialize any missing fields with the defau
 - `reply_sim_rerank_enabled` / `reply_sim_alpha` / `reply_sim_floor` / `reply_sim_span`: Re-ranking by similarity to the reply (§5 "Search Result Filtering and Ordering", step 2b). Off by default. `0.80` and `0.15` were measured with `multilingual-e5-base`; another embedding model changes the cosine range, so re-measure them.
 - `weak_related_bonus`: The weight of the related-term bonus used when weak matches are filled in (default `0.025`; §5 "Search Result Filtering and Ordering", step 7). Set to `0` to disable the bonus.
 - `pair_dedupe_enabled`: a chunk printed under Top matches is not printed again in the Q-A exchanges (§5 "Q-A Pairing Contract", 5).
+- `context_max_chars`: The upper bound on the size of the `# Recalled Memory Context` block that the UserPromptSubmit hook prints (default `9500`; allowed 2000–10000). Claude Code moves hook output longer than 10,000 characters to a file and leaves only the first 2,000 characters as an excerpt in Claude's context, so the search results of a longer block never reach Claude. A manual `--search` is not limited (§5 "Context size limit").
 - `dedup_threshold` and `context_char_limit` from v1.3.x are **removed**. If they remain in an existing `config.json`, they are ignored (no need to delete them).
 - Write values without quotes (`"vector_min_cos": 0.83`). Values of the wrong type or outside the allowed range are ignored (§3.5 "Allowed values").
 - Editing `config.json` changes `code_version`, so the next command automatically restarts the server and the new values take effect.
@@ -615,7 +617,7 @@ Final Score = (cos_sim × 0.7 + keyword_relevance × 0.3) × time_decay × b_ses
 | `b_session(record_session, current_session)` | `1.0` when both are equal and `current_session` is not `None`, otherwise `0.6` |
 | `combined_score(cos_sim, keyword_relevance, time_decay, b_session)` | the pair `(score, filter_score)` (table "`time_decay` and `b_session` order; they do not filter" below) |
 | `hybrid_search(conn, query, cfg, session_id=None, since=None, until=None)` | the whole search of §5 "Search Result Filtering and Ordering": `{"results", "pairs", "pairs_omitted"}` as in §4.5 "Response Format"; an empty query gives empty values |
-| `render_memory_context(query, data, notices=None, dedupe_pairs=False)` | the `# Recalled Memory Context` text made from that `data` (§5), with `notices` (a list of messages) at the top; `dedupe_pairs` is §5 "Q-A Pairing Contract", 5, and the hook's search passes the value of `pair_dedupe_enabled` |
+| `render_memory_context(query, data, notices=None, dedupe_pairs=False, max_chars=None)` | the `# Recalled Memory Context` text made from that `data` (§5), with `notices` (a list of messages) at the top; `dedupe_pairs` is §5 "Q-A Pairing Contract", 5, and the hook's search passes the value of `pair_dedupe_enabled` |
 | `render_placeholder(text, notices=None)` | the output without results: the heading `# Recalled Memory Context`, a blank line, the notices, then the line `text` (for example `_(memory search unavailable: …)_`) |
 
 **cos_sim (Mathematical Correctness)**:
@@ -959,6 +961,7 @@ Users edit `config.json` by hand (e.g. to tune `vector_min_cos`), so assume it m
 | `search_result_limit` | integer | 1–1365 |
 | `pair_top_n`, `pair_max_chars`, `search_query_max_chars`, `version_min_chars` | integer | ≥ 1 |
 | `min_results` | integer | ≥ 0 |
+| `context_max_chars` | integer | 2000–10000 (Claude Code moves hook output longer than 10,000 characters to a file; §5 "Context size limit") |
 | `half_life_days` | number (int or float) | > 0 |
 | `bm25_min_threshold` | number | ≥ 0 |
 | `min_score`, `vector_min_cos`, `relative_min_score_ratio`, `version_sim_threshold`, `reply_sim_alpha`, `reply_sim_floor`, `weak_related_bonus` | number | 0–1 |
@@ -1715,6 +1718,15 @@ Every [user] and [claude i/N] row recorded for the same conversational turn shar
    - The omission line is printed at the end of each exchange listed in `pairs_omitted`.
    - **Weak matches**: rows with `weak: true` are printed under `## Possibly related (weak matches — may be unrelated)`, after Top matches and before the Q-A exchanges, in the same `## [n] score=… saved=… <agent_name> turn=<turn_id>` form. `turn=<turn_id>` is printed in every strong and weak heading whose record has a `turn_id` (a record of an old DB without one has no `turn=` part), so a hit can be opened with `--show-turn` or `--recall-thread` even when its supplementary exchange was cut. Numbering continues from Top matches (`[n]` is unique in the block). The heading is printed only when there is at least one weak match.
    - **No top matches but weak matches**: print `_No relevant memories found._` in place of the Top matches block (no `## Top matches` heading and no versions sentence), then the weak-matches heading and rows, numbered from `[1]`. With neither top nor weak matches, the output stays `_No relevant memories found._`.
+   - **Context size limit**: the UserPromptSubmit hook (`--hook-submit`) passes `context_max_chars` as `max_chars` of `render_memory_context(query, data, notices=None, dedupe_pairs=False, max_chars=None)`. A manual `--search` passes nothing, so its output is not shortened. The degraded-state texts (§5.4, such as `_(memory search unavailable: …)_`) are not limited. `hybrid_search` is unchanged; only the rendering is limited.
+     - **Why**: Claude Code limits a hook's stdout to 10,000 characters. Longer output is saved to a file, and Claude receives only the path of that file and an excerpt of the first 2,000 characters, so the search results do not arrive. With `search_result_limit` 20, twenty chunks of about 400 characters make a block longer than 10,000 characters (about 10,900 were measured).
+     - **Size** (`context_size(text)`): the number of UTF-16 code units of the text (a character outside the BMP counts as 2) plus the number of newlines (so one newline counts as 2; a Windows pipe may deliver a newline as CR LF). The hook writes the block and one final newline, so the block fits when `context_size(block) + 2 <= max_chars`.
+     - **Shortening steps**: the query on the `Search query:` line is cut to its first 2,000 characters, with `…` added when it was cut. Then the whole block is built; if it fits, it is printed as it is. If not, the following are done in order, stopping as soon as the block fits.
+       1. Remove Top matches rows one at a time, starting with the lowest-ranked, only while more than 3 remain. After the last row kept, print `_(N lower-ranked match(es) omitted to keep this block within the context limit.)_` and a blank line (N is the number of removed rows). The chunks of removed rows do not count as "shown rows", so inside a Q-A exchange they are printed as text.
+       2. Remove Q-A exchanges one at a time, starting with the last. If none remains, do not print the `## Previous matching Q-A exchanges` heading.
+       3. Shorten the query on the `Search query:` line to the longest prefix, plus `…`, that makes the whole block fit (if it does not fit even with a zero-length query, make the query `…` and go on to 4).
+       4. Cut the text: print the longest beginning of the block (without trailing whitespace) that fits together with a blank line and `_(cut here to keep this block within the context limit.)_`.
+     - Notice lines and weak-match rows are not removed in steps 1 and 2.
 6. **Schema**: `memories.turn_id TEXT` with index `idx_memories_turn_id`. `insert_memory(..., turn_id=None)` is the keyword-only parameter. `get_memories_by_turn_id(conn, turn_id)` is the helper used by retrieval.
 
 > **Note: Background of the rendering order**
@@ -1990,6 +2002,7 @@ Embeddings are replaced with deterministic fake vectors built from `zlib.crc32` 
 | `TestPackaging` | `psutil` is listed in `pyproject.toml` `dependencies` |
 | `TestRepairLocking` | `BUSY_TIMEOUT_SECONDS` is 10; while `/repair` embeds a batch (stand-in model 0.2 s per record), another connection gets `BEGIN IMMEDIATE` within 0.5 s; two repairs started together on the same unindexed rows both end without an error and leave one vector per row; `_start_server` does not use a server whose `/health` reports another folder (`port_conflict`, returns False) |
 | `TestWeakMatches` | With one result passing the floors and `min_results: 3`, two weak rows are added, ordered by `filter_score`, marked `"weak": true` in `/search` and placed after the normal row; a candidate below `vector_min_cos` is added with its actual cos (its `filter_score` uses that cos); `min_results: 0` adds nothing; nothing is added when enough results pass; `search_result_limit` smaller than `min_results` caps the total; a weak candidate identical to a result row, or from a `turn_id` that already has 2 rows, is skipped; a candidate with `filter_score` below `1e-6` (an orthogonal vector) is never added; weak rows are not used for `pairs`; an empty query returns no weak rows; a weak candidate holding a term that two distinct leading Top-match exchanges share and the question lacks comes before a candidate with a higher `filter_score` (two rows of one exchange give no bonus; with `weak_related_bonus: 0` the order is by `filter_score`); `weak_related_bonus` defaults to `0.025` |
+| `TestContextLimit` | `context_size` counts UTF-16 code units and newlines. Without `max_chars` nothing is shortened. A block of 20 results longer than 10,000 characters fits in `context_max_chars`: the lowest Top matches go first and the omission line is printed. Top matches never go below 3 rows, and Q-A exchanges go from the last one. A long query line is shortened, and if the block still does not fit it ends with the cut line. The hook shortens with `context_max_chars`; a manual `--search` does not. `context_max_chars` values 1999, 10001, a fraction and a string are ignored with `config_type`; 10000 is accepted |
 
 ### Layer 5: `test_search_port.py` (no model needed)
 

@@ -87,7 +87,7 @@ _SERVER_STATE = {}        # per-process memo of ensure_server
 _QUICK_CHECK_DONE = {"v": False}
 _PROJECT = {"name": None}
 
-_INT_KEYS = {"server_port", "search_result_limit", "pair_top_n", "pair_max_chars", "search_query_max_chars",
+_INT_KEYS = {"context_max_chars", "server_port", "search_result_limit", "pair_top_n", "pair_max_chars", "search_query_max_chars",
              "version_min_chars", "min_results"}
 _UNCHECKED_KEYS = {"owner_id", "local_id", "connect_server_port", "connect_server_root"}
 _UNIT_KEYS = {"min_score", "vector_min_cos", "relative_min_score_ratio", "version_sim_threshold", "reply_sim_alpha",
@@ -248,6 +248,8 @@ def _config_value_ok(key, value):
         return value >= 1
     if key == "min_results":
         return value >= 0
+    if key == "context_max_chars":
+        return 2000 <= value <= 10000
     if key in ("half_life_days", "reply_sim_span"):
         return value > 0
     if key == "bm25_min_threshold":
@@ -1624,7 +1626,7 @@ def cmd_reembed():
 
 # ---------------------------------------------------------------- searching / saving whole messages
 
-def _search_text(query, session_id, since, until, cfg, dedupe=False, extra_notices=None):
+def _search_text(query, session_id, since, until, cfg, dedupe=False, extra_notices=None, max_chars=None):
     """The `# Recalled Memory Context` text for a query (a placeholder when the search cannot run)."""
     def placeholder(text):
         return render_placeholder(text, (extra_notices or []) + _take_notices())
@@ -1652,7 +1654,8 @@ def _search_text(query, session_id, since, until, cfg, dedupe=False, extra_notic
             data = _post("/search", body, port=cfg["server_port"])
     except (HttpFailure, urllib.error.URLError, OSError, ValueError) as e:
         return placeholder(f"_(memory search unavailable: {type(e).__name__}: {e})_")
-    return render_memory_context(q, data, (extra_notices or []) + _take_notices(), dedupe_pairs=dedupe)
+    return render_memory_context(q, data, (extra_notices or []) + _take_notices(), dedupe_pairs=dedupe,
+                                 max_chars=max_chars)
 
 
 def _save_chunks(role, text, turn_id, session_id, cfg):
@@ -1842,7 +1845,7 @@ def cmd_hook_submit():
     # Step 3: search (an error here must not stop Step 4)
     try:
         out = _search_text(user_text, sid, None, None, cfg, dedupe=bool(cfg["pair_dedupe_enabled"]),
-                           extra_notices=extra_notices)
+                           extra_notices=extra_notices, max_chars=cfg["context_max_chars"])
     except Exception as e:  # noqa: BLE001
         out = render_placeholder(f"_(memory search unavailable: {type(e).__name__})_")
     sys.stdout.write(sanitize_surrogates(out))

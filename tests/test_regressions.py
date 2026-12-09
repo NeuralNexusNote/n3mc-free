@@ -1034,3 +1034,57 @@ class TestWeakMatches:
         res0 = p.hybrid_search(conn, q, {"min_results": 3, "weak_related_bonus": 0})["results"]
         assert [r["content"] for r in res0 if r["weak"]][0] == "[user] gamma plain one"
         assert p.DEFAULT_CONFIG["weak_related_bonus"] == 0.025
+
+
+class TestContextLimit:
+    def _data(self, n=20, size=400, pair_rows=3):
+        rows = [{"id": f"id{i}", "content": f"[claude] {i:02d}" + "あ" * size, "timestamp": "2026-11-13T01:34:56+00:00",
+                 "turn_id": f"T{i}", "score": 1.0 - i * 0.01, "weak": False, "agent_name": "claude-code"} for i in range(n)]
+        pairs = {f"T{i}": [{"id": f"p{i}{j}", "content": "い" * 300, "timestamp": "2026-11-13T01:34:56+00:00"} for j in range(pair_rows)]
+                 for i in range(3)}
+        return {"results": rows, "pairs": pairs, "pairs_omitted": {}}
+
+    def test_size_counts_utf16_and_newlines(self):
+        assert p.context_size("ab\ncd") == 6 and p.context_size("😀") == 2
+
+    def test_unlimited_without_max_chars(self):
+        assert p.context_size(p.render_memory_context("q", self._data())) > 10000
+
+    def test_fits_and_drops_lowest_ranked_first(self):
+        out = p.render_memory_context("q", self._data(), max_chars=9500)
+        assert p.context_size(out) + 2 <= 9500
+        assert "lower-ranked match(es) omitted to keep this block within the context limit" in out
+        assert "[claude] 00" in out and "[claude] 19" not in out
+
+    def test_keeps_three_top_matches_and_drops_pairs_next(self):
+        out = p.render_memory_context("q", self._data(n=5, size=900, pair_rows=3), max_chars=5000)
+        assert p.context_size(out) + 2 <= 5000 and out.count("## [") >= 3
+        assert out.count("### turn_id:") < 3          # the last exchanges went first
+
+    def test_long_query_line_is_shortened_then_text_cut(self):
+        q = "質" * 9000
+        out = p.render_memory_context(q, self._data(n=3, size=100, pair_rows=0), max_chars=2500)
+        assert p.context_size(out) + 2 <= 2500 and out.startswith("# Recalled Memory Context\nSearch query: 質")
+        out = p.render_memory_context("q", self._data(n=3, size=3000, pair_rows=0), max_chars=2000)
+        assert p.context_size(out) + 2 <= 2000 and out.rstrip().endswith("_(cut here to keep this block within the context limit.)_")
+
+    def test_hook_uses_context_max_chars_and_search_does_not(self, monkeypatch, fake_embeddings, capsys):
+        c = d.get_connection(n3memory.DB_PATH)
+        d.init_db(c)
+        for i in range(20):
+            add(c, "[claude 1/1] " + "内容です。" * 80, f"T{i}", vec=vec_with_cos("内容", 0.97 - i * 0.001, str(i)))
+        c.close()
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"session_id": "s", "prompt": "内容"})))
+        out = io.StringIO()
+        monkeypatch.setattr(sys, "stdout", out)
+        n3memory.cmd_hook_submit()
+        assert p.context_size(out.getvalue()) + 2 <= 9500
+        monkeypatch.setattr(sys, "stdout", sys.__stdout__)
+
+    def test_config_range(self, isolated_home):
+        for bad in (1999, 10001, 9500.5, "9500"):
+            (isolated_home["home"] / "config.json").write_text(json.dumps({"context_max_chars": bad}), encoding="utf-8")
+            assert n3memory._load_config()["context_max_chars"] == 9500
+            assert "context_max_chars" in n3memory._read_notices()["config_type"]["message"]
+        (isolated_home["home"] / "config.json").write_text(json.dumps({"context_max_chars": 10000}), encoding="utf-8")
+        assert n3memory._load_config()["context_max_chars"] == 10000

@@ -570,7 +570,8 @@ PRAGMA wal_autocheckpoint = 1000;
   "reply_sim_floor":      0.80,
   "reply_sim_span":       0.15,
   "weak_related_bonus":   0.025,
-  "pair_dedupe_enabled":  true
+  "pair_dedupe_enabled":  true,
+  "context_max_chars":    9500
 }
 ```
 
@@ -586,6 +587,7 @@ PRAGMA wal_autocheckpoint = 1000;
 - `reply_sim_rerank_enabled` / `reply_sim_alpha` / `reply_sim_floor` / `reply_sim_span`: 返答との近さで並べ直す処理（§5「検索結果の絞り込みと並べ方」の 2b）。既定は off。`0.80` と `0.15` は `multilingual-e5-base` で測った値で、埋め込みのモデルを替えるとコサインの分布が変わるので、測り直す。
 - `weak_related_bonus`: 弱い候補を補うときの関連語の加点の重み（規定値 `0.025`、§5「検索結果の絞り込みと並べ替え」の手順 7）。`0` で加点しない。
 - `pair_dedupe_enabled`: Top matches に出した分割を、Q-A の往復でもう一度出さない（§5「Q-A ペアリング契約」5）。
+- `context_max_chars`: UserPromptSubmit フックが出す `# Recalled Memory Context` の塊の大きさの上限（規定値 `9500`。許される値は 2000〜10000）。Claude Code は 10,000 文字を超えるフックの出力をファイルに移し、Claude の文脈には先頭 2,000 文字の抜粋だけを残すので、超えた塊の検索結果は Claude に届かない。手動の `--search` には上限をかけない（§5「文脈の大きさの上限」）。
 - v1.3.x の `dedup_threshold` と `context_char_limit` は**廃止**。既存の `config.json` に残っていても読まれない（消さなくてよい）。
 - 値は引用符を付けずに書く（`"vector_min_cos": 0.83`）。型が違う値や許される範囲外の値は無視される（§3.5「許される値」）。
 - `config.json` を書き換えると `code_version` が変わり、次のコマンドでサーバーが自動で起動し直して新しい値が効く。
@@ -615,7 +617,7 @@ Final Score = (cos_sim × 0.7 + keyword_relevance × 0.3) × time_decay × b_ses
 | `b_session(record_session, current_session)` | 両方が等しく、`current_session` が `None` でなければ `1.0`、それ以外は `0.6` |
 | `combined_score(cos_sim, keyword_relevance, time_decay, b_session)` | 組 `(score, filter_score)`（下の表「`time_decay` と `b_session` は並べるためのもので、絞り込みには使わない」） |
 | `hybrid_search(conn, query, cfg, session_id=None, since=None, until=None)` | §5「検索結果の絞り込みと並べ替え」の検索全体。§4.5「レスポンス形式」の `{"results", "pairs", "pairs_omitted"}` を返す。空のクエリでは空の値 |
-| `render_memory_context(query, data, notices=None, dedupe_pairs=False)` | その `data` から作った `# Recalled Memory Context` の文（§5）。`notices`（メッセージのリスト）を先頭に出す。`dedupe_pairs` は §5「Q-A ペアリング契約」5。フックの検索は `pair_dedupe_enabled` の値を渡す |
+| `render_memory_context(query, data, notices=None, dedupe_pairs=False, max_chars=None)` | その `data` から作った `# Recalled Memory Context` の文（§5）。`notices`（メッセージのリスト）を先頭に出す。`dedupe_pairs` は §5「Q-A ペアリング契約」5。フックの検索は `pair_dedupe_enabled` の値を渡す |
 | `render_placeholder(text, notices=None)` | 結果のないときの出力: 見出し `# Recalled Memory Context`、空行、知らせ、そして `text` の行（たとえば `_(memory search unavailable: …)_`） |
 
 **cos_sim（数学的正当性）**:
@@ -957,6 +959,7 @@ db_path = base_dir + "\\data\\memory.db" # NG
 | `search_result_limit` | 整数 | 1〜1365 |
 | `pair_top_n`, `pair_max_chars`, `search_query_max_chars`, `version_min_chars` | 整数 | ≥ 1 |
 | `min_results` | 整数 | ≥ 0 |
+| `context_max_chars` | 整数 | 2000〜10000（Claude Code は 10,000 文字を超えるフックの出力をファイルに移す。§5「文脈の大きさの上限」） |
 | `half_life_days` | 数値（int または float） | > 0 |
 | `bm25_min_threshold` | 数値 | ≥ 0 |
 | `min_score`, `vector_min_cos`, `relative_min_score_ratio`, `version_sim_threshold`, `reply_sim_alpha`, `reply_sim_floor`, `weak_related_bonus` | 数値 | 0〜1 |
@@ -1713,6 +1716,15 @@ N3MC は「完全保存」を謳う製品である。フックの書き込み経
    - 省略の行は `pairs_omitted` にある往復の最後に出す。
    - **弱い候補**: `weak: true` の行は、Top matches の後、Q-A の往復の前に、`## Possibly related (weak matches — may be unrelated)` の見出しの下に、同じ `## [n] score=… saved=… <agent_name> turn=<turn_id>` の形で出す。`turn=<turn_id>` は、記録に `turn_id` がある強い一致・弱い一致のすべての見出しに付ける（`turn_id` のない旧 DB の記録には付けない）。補足の往復が省かれても、ヒットから `--show-turn` や `--recall-thread` で開ける。番号は Top matches から続ける（ブロックの中で `[n]` は重ならない）。見出しは弱い候補が 1 件以上あるときだけ出す。
    - **Top matches が 0 件で弱い候補があるとき**: Top matches のブロック（`## Top matches` の見出しと版の一文）の代わりに `_No relevant memories found._` を出し、その後に弱い候補の見出しと行を `[1]` から出す。どちらも 0 件のときは、`_No relevant memories found._` だけ。
+   - **文脈の大きさの上限**: `render_memory_context(query, data, notices=None, dedupe_pairs=False, max_chars=None)` の `max_chars` を、UserPromptSubmit フック（`--hook-submit`）は `context_max_chars` の値で渡す。手動の `--search` は渡さず、出力は短くならない。縮退時の文言（§5.4 の `_(memory search unavailable: …)_` など）には上限をかけない。`hybrid_search` は変えない。上限をかけるのはレンダリングだけである。
+     - **理由**: Claude Code は、フックの stdout を 10,000 文字までに制限している。超えた出力はファイルに保存され、Claude にはそのファイルのパスと先頭 2,000 文字の抜粋だけが渡り、検索結果が届かない。`search_result_limit` が 20 のとき、400 字ほどの分割が 20 件並ぶと塊は 10,000 文字を超える（約 10,900 文字を測った）。
+     - **大きさ**（`context_size(text)`）: テキストの UTF-16 のコード単位の数（BMP の外の文字は 2 と数える）に、改行の数を足したもの（つまり改行 1 つを 2 と数える。Windows のパイプは改行を CR LF で渡すことがある）。フックは塊と最後の改行 1 つを書くので、`context_size(塊) + 2 <= max_chars` のときに塊は収まる。
+     - **短くする手順**: `Search query:` の行の質問は、先頭 2,000 字に切り、切ったときは `…` を付ける。そのうえで塊の全体を作り、収まればそのまま出力する。収まらなければ次を順に行い、収まったところでやめる。
+       1. Top matches の行を、順位の最も低いものから 1 行ずつ外す。外すのは、残りが 3 行より多い間だけとする。残した最後の行のあとに `_(N lower-ranked match(es) omitted to keep this block within the context limit.)_` と空行を出力する（N は外した行の数）。外した行の分割は「出した行」に数えないので、その記録の分割は往復の中で本文のまま出す。
+       2. Q-A の往復を、最後のものから 1 つずつ外す。1 つも残らないときは、`## Previous matching Q-A exchanges` の見出しを出力しない。
+       3. `Search query:` の行の質問を、先頭からの最も長い部分に `…` を付けたものに縮める（質問を 0 文字にしても収まらないときは、質問を `…` にしたうえで 4 に進む）。
+       4. テキストを切る。塊の先頭部分（末尾の空白を除く）、空行、`_(cut here to keep this block within the context limit.)_` を合わせて収まる、最も長い先頭部分を出力する。
+     - 知らせと弱い候補の行は、手順 1 と 2 では外さない。
 6. **スキーマ**: `memories.turn_id TEXT` 列 + `idx_memories_turn_id` インデックス。`insert_memory(..., turn_id=None)` はキーワード専用引数。取得には `get_memories_by_turn_id(conn, turn_id)` を使用します。
 
 > **補足: レンダリング順序の設計背景**
@@ -1985,6 +1997,7 @@ python -m pytest tests/ -v
 | `TestPackaging` | `psutil` が `pyproject.toml` の `dependencies` に入っている |
 | `TestRepairLocking` | `BUSY_TIMEOUT_SECONDS` は 10。`/repair` がバッチを埋め込んでいる間（1 件 0.2 秒の代役のモデル）に、別の接続が 0.5 秒以内に `BEGIN IMMEDIATE` を取れる。同じ未インデックスの行に対して 2 つの修復を同時に動かしても、どちらもエラーなく終わり、どの行もベクトルは 1 つだけ残る。`_start_server` は、`/health` が別のフォルダを返すサーバーを使わない（`port_conflict`、False を返す） |
 | `TestWeakMatches` | 下限を通った結果が 1 件で `min_results: 3` なら弱い候補が 2 件足され、`filter_score` の順に並び、`/search` で `"weak": true` が付き、普通の行の後に来る、`vector_min_cos` 未満の候補は実際の cos で足される（`filter_score` もその cos で計算）、`min_results: 0` では何も足さない、十分な件数が通ったときは足さない、`search_result_limit` が `min_results` より小さければ合計はその上限まで、結果の行と同じ content の候補や、すでに 2 件ある `turn_id` の候補は飛ばす、`filter_score` が `1e-6` 未満の候補（直交するベクトル）は足さない、弱い候補は `pairs` に使わない、空のクエリでは弱い候補も返さない、Top matches の先頭の別々の 2 往復が共有し質問にない語を含む弱い候補が、`filter_score` のより高い候補より先に来る（1 つの往復の 2 行だけでは加点しない。`weak_related_bonus: 0` では `filter_score` の順）、`weak_related_bonus` の既定は `0.025` |
+| `TestContextLimit` | `context_size` は UTF-16 のコード単位と改行を数える。`max_chars` なしでは短くならない。20 件で 10,000 文字を超える塊が `context_max_chars` に収まり、Top matches の下位から外れて省略の行が出る。Top matches は 3 行より少なくならず、往復は最後のものから外れる。長い質問の行は縮められ、それでも収まらなければ切る行で終わる。フックは `context_max_chars` で縮め、手動の `--search` は縮めない。`context_max_chars` の 1999・10001・小数・文字列は `config_type` で無視され、10000 は受け付ける |
 
 ### Layer 5: `test_search_port.py`（モデル不要）
 
