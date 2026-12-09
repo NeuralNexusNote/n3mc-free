@@ -283,7 +283,7 @@ Let Claude Code generate the code from the specification:
 4. **Ask**: in the prompt box, send "Please implement N3MemoryCore according to the specification `N3MemoryCore_v1.9.5_Free_EN.md`."
 
 Claude Code shows the folder and asks you once to confirm it; then it writes the code, configures the hooks, and sets everything up. It stops instead if the folder holds other files, so that a project of yours is not overwritten.
-Setup takes about 30 minutes to 1 hour (a measured example on a Hyper-V virtual machine took about 36 minutes; varies by environment and model).
+Setup takes about 30 minutes to 1 hour (varies by environment and model).
 Memory kicks in from the next session. The generated code stays in that folder: deleting or moving it later stops the memory.
 
 ---
@@ -406,6 +406,20 @@ This code also turns on search settings that are **not in the specification**. T
 To get the specification's search, write `vector_min_cos` 0.85, `fts_stopwords` false and 0 for the other settings. A `config.json` written by an older version keeps its own `vector_min_cos`.
 
 The specification includes the setting that does not inject the same text twice (`pair_dedupe_enabled`).
+
+### Sharing memory with another N3MC on the same PC (optional)
+
+If you already use another N3MC Free or Pro on this PC — for example the edition for another AI agent — this one can save to and search that memory instead of keeping its own. Write the other server's port and the absolute path of its data folder in `~/.n3mc/config.json`:
+
+```json
+  "connect_server_port": 18521,
+  "connect_server_root": "C:/Users/<you>/.n3mc-pro"
+```
+
+- Before each search and save, it checks that the server on that port really uses that data folder. If it does not, or the server is not running, the turn is neither searched nor saved and a notice tells you; the text stays in this folder's `audit.log`. It never falls back to its own memory, and never starts or stops the other server.
+- Records are not copied between the two memories. Commands that work on this folder's own memory (such as `--repair`) are refused while connected.
+- Back up the other memory with its own procedure.
+- To go back to this folder's own memory, set both values to `null`.
 
 ### Backup and restore
 

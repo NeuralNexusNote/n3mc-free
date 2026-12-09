@@ -477,9 +477,30 @@ The CLI classifies the `/health` response as follows (`_health_decision(health)`
 - `--repair` returns without doing anything and prints the reason as one line to stderr. It does not send `/repair` either.
 - `--list`, `--recall-thread`, and `--show-turn` already read our own DB directly, so they work unchanged.
 
+#### Connecting to another N3MC server on the same PC (optional)
+
+By default this folder keeps its own memory (**standalone mode**). To share the memory of another N3MC Free or Pro (SQLite) that already runs on the same PC — including the edition for another AI agent — set both keys in `config.json`:
+
+```json
+  "connect_server_port":  18521,
+  "connect_server_root":  "C:/Users/<you>/.n3mc-pro"
+```
+
+`connect_server_port` is the target's `server_port` (an integer 1–65535, not a boolean) and `connect_server_root` is the absolute path of the target's data folder (its `HOME_DIR`). Both default to `null`. These keys are checked here, not by `_config_value_ok`.
+
+- **Which mode**: both `null` → standalone. Both valid, and the root is not this folder's own `HOME_DIR` → **connected mode**. Anything else (only one set, a wrong type, a relative path, this folder's own root) → standalone, with the notice `connection_incomplete` ("connect_server_port and connect_server_root must both be set to valid values to share another N3MC server's memory. This folder keeps its own memory until then."). The notice is cleared when both keys are valid or both are `null`.
+- **Check the target every time**: before each search and each save, send `GET /health` to `http://127.0.0.1:<connect_server_port>` (no proxy, `Host: 127.0.0.1:<connect_server_port>`, 5 seconds) and compare `root` with `connect_server_root` after `os.path.normcase(os.path.abspath(...))`. `code_version` is not compared. Connect only to `127.0.0.1`.
+- **Search and save**: the hooks and `--search` send the ordinary `POST /search` body to the target, and the hooks and `--buffer` send the ordinary `POST /buffer` body. A save carries this product's `agent_name`, the hook's `session_id` and `turn_id`, and this folder's `local_id`; it does not send `owner_id`, so the target uses its own owner. The target's ranking and settings decide the result; this folder's search settings are not used.
+- **Project**: when the hook has a project folder, a save also sends `project`: the folder name of the Git top level of that folder (`git rev-parse --show-toplevel`, at most 2 seconds), or the folder's own name when it is not inside a Git repository. Without a project folder, `project` is not sent. A Pro target stores it; a Free target ignores it. This folder's own DB never stores it.
+- **Nothing goes into this folder's DB**: in connected mode, saves are never written to this folder's DB, and the hooks do not start this folder's server. `audit.log` is written in this folder as usual (§5.1).
+- **When the target cannot be used** (no answer, an error, or a different `root`): do not search and do not save, and do not fall back to this folder's DB. Emit the notice `shared_server_unavailable` ("The N3MC server set in connect_server_port/connect_server_root (<root>, port <port>) is not answering or belongs to another folder. This turn was neither searched nor saved; it is kept only in audit.log."), print the reason as one line to stderr, and output `# Recalled Memory Context\n\n_(memory search unavailable: the connected N3MC server is not available)_\n` in place of the search result. The text of the turn remains in `audit.log`.
+- **Never manage the target**: never start, stop, restart or replace the target, and never send it `/shutdown`, `/repair` or `/reembed`. `--repair` and `--reembed` work on this folder's own DB only: in connected mode they print `This command works on this folder's own memory; it is not available while connect_server_port and connect_server_root are set.` to stderr and exit with status 1. `--list`, `--show-turn` and `--recall-thread` keep reading this folder's own DB. To read or manage the shared records, use the target's own commands with its data folder.
+- **No automatic copy**: records are never copied or moved between this folder and the target. To move older records, use the receiving product's import or migration command (Free has none of its own; verify which ids the receiving product keeps).
+- **Backup**: back up the target with the target's own procedure, and this folder's `audit.log` separately.
+
 #### Notices (`_notify`)
 
-Notices that require human action (`stale_server`, `port_conflict`, `server_start_failed`, `config_unreadable`, `config_type`, `db_corrupt`, `embed_model_mismatch`, `save_failed`, `behavior_md_edited:<hash>`) are emitted with `_notify(key, message)`:
+Notices that require human action (`stale_server`, `port_conflict`, `connection_incomplete`, `shared_server_unavailable`, `server_start_failed`, `config_unreadable`, `config_type`, `db_corrupt`, `embed_model_mismatch`, `save_failed`, `behavior_md_edited:<hash>`) are emitted with `_notify(key, message)`:
 
 1. Print to stderr.
 2. Record `{"ts", "hook": "notice", "key", "message"}` in `audit.log` (only once for the same key and message).
@@ -528,6 +549,8 @@ Complete `config.json` schema (auto-initialize any missing fields with the defau
   "local_id":             "<UUIDv4 auto-generated>",
   "bind_host":            "127.0.0.1",
   "server_port":          18520,
+  "connect_server_port":  null,
+  "connect_server_root":  null,
   "embed_model":          "intfloat/multilingual-e5-base",
   "half_life_days":       90,
   "bm25_min_threshold":   0.1,
@@ -925,13 +948,14 @@ Users edit `config.json` by hand (e.g. to tune `vector_min_cos`), so assume it m
 
 - **Both at once** (a value of a wrong type or out of range, and missing IDs or default keys): add the missing keys and save as in the last row, and leave the wrong value in the file as it is (it is not replaced by its default). That key alone still uses its default, and the `config_type` notice stays.
 
-- Type check (`_config_value_ok(key, value)`): if the default is a boolean, accept only booleans; if a string, accept only strings; numbers follow the table below (booleans are never numbers). Keys whose default is `None` (`owner_id`, `local_id`) and keys not in the defaults are not checked.
+- Type check (`_config_value_ok(key, value)`): if the default is a boolean, accept only booleans; if a string, accept only strings; numbers follow the table below (booleans are never numbers). Keys whose default is `None` (`owner_id`, `local_id`, `connect_server_port`, `connect_server_root`) and keys not in the defaults are not checked.
 
 **Allowed values**:
 
 | Keys | Type | Allowed range |
 |---|---|---|
 | `server_port` | integer | 1–65535 |
+| `connect_server_port`, `connect_server_root` | integer / absolute path, or `null` | checked in §3 "Connecting to another N3MC server on the same PC" |
 | `search_result_limit` | integer | 1–1365 |
 | `pair_top_n`, `pair_max_chars`, `search_query_max_chars`, `version_min_chars` | integer | ≥ 1 |
 | `min_results` | integer | ≥ 0 |
@@ -2004,6 +2028,17 @@ Embeddings are replaced with deterministic fake vectors built from `zlib.crc32` 
 |---|---|
 | `TestChunkLimit` | No chunk is longer than `max_chars` (paragraph and sentence paths, `max_chars` 400 and small values, Japanese text); `chunk_text('x' * 10 + '\n\n' + 'y' * 400)` keeps all 410 letters and returns chunks of at most 400 |
 | `TestWindowsHookPaths` | `is_own_hook` recognizes `C:\Tools\n3mc-hook.exe` and `C:\Tools\n3mc-stop-hook.exe` written with backslashes and no quotes, and `--init` then replaces such an entry instead of adding a second one |
+
+### Connected mode: `test_connected_mode.py` (no model needed)
+
+The target is a stub HTTP server (or a `TestClient` app) whose `/health` returns a temporary folder as `root`. No real N3MC server and no real data folder are used.
+
+| Test Class | Tests | Coverage |
+|---|---|---|
+| `TestConnectConfig` | `default_is_standalone`, `one_key_only_is_standalone_with_notice`, `invalid_values_are_standalone_with_notice`, `own_root_is_standalone_with_notice`, `notice_cleared_when_valid` | Mode selection and `connection_incomplete` |
+| `TestConnectedSaveSearch` | `search_and_save_go_to_target`, `save_body_has_ids_without_owner`, `own_db_not_written`, `audit_log_still_written` | With a stub target server in another temporary folder: the hooks and the CLI send `/search` and `/buffer` there, with `agent_name`, `session_id`, `turn_id` and `local_id` and without `owner_id`; this folder's DB gets no row |
+| `TestConnectedUnavailable` | `no_answer_no_fallback`, `root_mismatch_no_fallback` | No search and no save, no local DB row, the `shared_server_unavailable` notice, the `memory search unavailable` line, the turn in `audit.log` |
+| `TestConnectedNoManagement` | `never_starts_or_stops_target`, `local_commands_refused` | No `/shutdown`, `/repair` or `/reembed` reaches the stub; the refused commands exit 1 with the message of §3 |
 
 ### Safe import path: `test_safe_path.py` (no model needed)
 

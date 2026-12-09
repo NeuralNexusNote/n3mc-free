@@ -6,6 +6,14 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [1.9.5] - Unreleased
 
+### Added
+- **Optional connection to another N3MC server on the same PC**: with
+  `connect_server_port` and `connect_server_root` in `config.json`, searches
+  and saves go to another N3MC Free or Pro server (for example the edition
+  for another AI agent) after its data folder is checked. Nothing is written
+  to this folder's DB, there is no fallback to it, and the other server is
+  never started or stopped. Off by default.
+
 ### Removed
 - **The CPU cross-encoder rerank (specification §5, step 5b) and the judgement that gives no Top matches for a
   fact question that no stored record answers (step 6b) are removed.** The rerank model
@@ -20,7 +28,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Docs
 - README (EN / JP): the requirements now list the Claude Code plan and the generation effort of Method A — about
   9,000 lines of Python with the tests, which takes time and consumes a lot of usage (tokens). No change to the code.
-- README (EN / JP): the setup time is now "about 30 minutes to 1 hour" (a measured run took about 36 minutes), and the Requirements and "About this project" sections come right after the disclaimer, before "How It Works".
+- README (EN / JP): the setup time is now "about 30 minutes to 1 hour", and the Requirements and "About this project" sections come right after the disclaimer, before "How It Works".
 - README (EN / JP): the top now gives what a reader needs before deciding — who it is for, what you get, what you do,
   what it costs, where the memory lives, when it is not a fit, and the license — followed by the shortest way to
   start. A table for choosing among the N3MemoryCore products is added. The comparison with Lite names generation
