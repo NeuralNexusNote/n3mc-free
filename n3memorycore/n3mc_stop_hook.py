@@ -50,16 +50,8 @@ def _reply_excluded(event):
     """The reply of an excluded turn, or a reply that holds a credential, is left out of everything."""
     if not isinstance(event, dict):
         return False
-    memory_dir = _os.path.dirname(AUDIT_LOG)
-    session_id = event.get("session_id") or ""
-    turn_id = exclusion.read_turn_id(memory_dir, session_id)
-    if turn_id and exclusion.is_turn_excluded(memory_dir, session_id, turn_id):
-        return True
-    if not turn_id and exclusion.is_turn_excluded(memory_dir, session_id, ""):
-        return True
-    reply = event.get("last_assistant_message")
-    text = exclusion.extract_text(reply) if reply is not None else ""
-    return bool(text) and exclusion.text_excluded(text)
+    return exclusion.reply_excluded(_os.path.dirname(AUDIT_LOG), event.get("session_id") or "",
+                                    event.get("last_assistant_message"))
 
 
 def main():

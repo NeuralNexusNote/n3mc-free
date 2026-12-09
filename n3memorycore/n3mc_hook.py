@@ -64,8 +64,9 @@ def main():
             excluded = exclusion.prompt_excluded(event)
             if not excluded and "last_assistant_message" in event:
                 lam = event.get("last_assistant_message")
-                if isinstance(lam, str) and exclusion.text_excluded(lam):
-                    # the previous reply is left out of the log (it is also left out of the DB)
+                if exclusion.reply_excluded(_os.path.dirname(AUDIT_LOG), event.get("session_id") or "", lam):
+                    # the previous reply is left out of the log (it is also left out of the DB): its turn
+                    # was excluded (a save refusal), or it holds a credential
                     payload = {k: v for k, v in event.items() if k != "last_assistant_message"}
                     raw_for_log = json.dumps(payload, ensure_ascii=True)[:4096]
         except Exception as e:  # noqa: BLE001

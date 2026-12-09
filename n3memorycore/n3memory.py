@@ -90,11 +90,12 @@ _QUICK_CHECK_DONE = {"v": False}
 _PROJECT = {"name": None}
 
 _INT_KEYS = {"context_max_chars", "server_port", "search_result_limit", "pair_top_n", "pair_max_chars", "search_query_max_chars",
-             "version_min_chars", "min_results", "kw_only_min_terms", "top_matches_max"}
+             "version_min_chars", "min_results", "kw_only_min_terms", "top_matches_max",
+             "version_prefix_chars", "top_matches_session_max"}
 _UNCHECKED_KEYS = {"owner_id", "local_id", "connect_server_port", "connect_server_root"}
 _UNIT_KEYS = {"min_score", "vector_min_cos", "relative_min_score_ratio", "version_sim_threshold", "reply_sim_alpha",
               "reply_sim_floor", "weak_related_bonus", "cross_lang_min_cos", "semantic_rescue_min_cos",
-              "semantic_rescue_margin"}
+              "semantic_rescue_margin", "cross_lang_margin", "kw_coverage_power", "version_short_sim"}
 
 
 # ---------------------------------------------------------------- audit log / notices
@@ -249,7 +250,7 @@ def _config_value_ok(key, value):
         return 1 <= value <= 1365
     if key in ("pair_top_n", "pair_max_chars", "search_query_max_chars", "version_min_chars"):
         return value >= 1
-    if key in ("min_results", "kw_only_min_terms", "top_matches_max"):
+    if key in ("min_results", "kw_only_min_terms", "top_matches_max", "version_prefix_chars", "top_matches_session_max"):
         return value >= 0
     if key == "context_max_chars":
         return 2000 <= value <= 10000
@@ -1892,8 +1893,8 @@ def cmd_hook_submit():
         else:
             prev_text = _read_prev_reply(event.get("transcript_path"), user_text)
         if prev_text and prev_text.strip():
-            if (exclusion.is_turn_excluded(MEMORY_DIR, session_id, prev_turn) if prev_turn else False) \
-                    or exclusion.text_excluded(prev_text):
+            # the same rule as Stop and the entry point (the empty turn_id's marker counts too)
+            if exclusion.reply_excluded(MEMORY_DIR, session_id, prev_text):
                 extra_notices.append(exclusion.EXCLUDED_NOTICE)
             elif prev_turn or not _reply_already_saved(prev_text, sid, tgt):
                 _save_chunks("claude", prev_text, prev_turn or str(uuid.uuid4()), sid, cfg)

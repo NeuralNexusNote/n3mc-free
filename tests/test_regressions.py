@@ -1235,3 +1235,84 @@ class TestNoDuplicateReplyWithoutTurnFile:
         os.remove(n3memory.exclusion.turn_id_path(n3memory.MEMORY_DIR, "s"))
         self._second(monkeypatch, tmp_path)
         assert self._replies() == ["[claude] the answer"]
+
+
+class TestExcludedPreviousReply:
+    """A reply of a refused turn is left out of the entry point's audit line, the DB and the context."""
+    _run = TestHookSubmit._run
+    _transcript = TestHookSubmit._transcript
+    _u = TestHookSubmit._u
+    _a = TestHookSubmit._a
+    REPLY = "zebra-quartz reply of the refused turn"
+
+    def _entry(self, monkeypatch, event):
+        from n3memorycore import n3mc_hook
+        monkeypatch.setattr(n3mc_hook.subprocess, "run", lambda *a, **k: type("R", (), {"returncode": 0})())
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(event)))
+        n3mc_hook.main()
+
+    def _audit(self, isolated_home):
+        f = isolated_home["mem"] / "audit.log"
+        return f.read_text(encoding="utf-8") if f.exists() else ""
+
+    def _records(self):
+        if not os.path.exists(n3memory.DB_PATH):
+            return []
+        c = d.get_connection(n3memory.DB_PATH)
+        try:
+            return [(r["content"], r["turn_id"]) for r in d.get_all_memories(c)]
+        finally:
+            c.close()
+
+    @pytest.mark.parametrize("reply", [REPLY, [{"type": "text", "text": REPLY}]])
+    def test_refused_turn_reply_attached_to_the_next_prompt(self, monkeypatch, fake_embeddings, isolated_home, reply):
+        self._entry(monkeypatch, {"session_id": "s", "prompt": "この会話は保存しないでください"})
+        self._run(monkeypatch, {"session_id": "s", "prompt": "この会話は保存しないでください"})
+        event = {"session_id": "s", "prompt": "next ordinary question", "last_assistant_message": reply}
+        self._entry(monkeypatch, event)
+        _, out = self._run(monkeypatch, event)
+        log = self._audit(isolated_home)
+        assert "zebra-quartz" not in log and "next ordinary question" in log
+        contents = [c for c, _ in self._records()]
+        assert contents == ["[user] next ordinary question"]
+        assert "zebra-quartz" not in out
+
+    def test_other_sessions_are_not_affected(self, monkeypatch, fake_embeddings, isolated_home):
+        self._entry(monkeypatch, {"session_id": "s", "prompt": "この会話は保存しないでください"})
+        self._run(monkeypatch, {"session_id": "s", "prompt": "この会話は保存しないでください"})
+        self._run(monkeypatch, {"session_id": "t", "prompt": "first in t"})
+        event = {"session_id": "t", "prompt": "second in t", "last_assistant_message": "a normal reply in t"}
+        self._entry(monkeypatch, event)
+        self._run(monkeypatch, event)
+        assert "a normal reply in t" in self._audit(isolated_home)
+        assert "[claude] a normal reply in t" in [c for c, _ in self._records()]
+
+    def _refuse_without_turn_file(self, monkeypatch):
+        real = exclusion.write_turn_id
+        monkeypatch.setattr(exclusion, "write_turn_id", lambda *a: (_ for _ in ()).throw(OSError("ro")))
+        self._run(monkeypatch, {"session_id": "s", "prompt": "この会話は保存しないでください"})
+        monkeypatch.setattr(exclusion, "write_turn_id", real)
+        assert exclusion.read_turn_id(n3memory.MEMORY_DIR, "s") == ""
+        assert exclusion.is_turn_excluded(n3memory.MEMORY_DIR, "s", "")
+
+    def test_empty_turn_id_marker_attached_reply(self, monkeypatch, fake_embeddings, isolated_home):
+        self._refuse_without_turn_file(monkeypatch)
+        event = {"session_id": "s", "prompt": "next ordinary question", "last_assistant_message": self.REPLY}
+        self._entry(monkeypatch, event)
+        self._run(monkeypatch, event)
+        assert "zebra-quartz" not in self._audit(isolated_home)
+        assert [c for c, _ in self._records()] == ["[user] next ordinary question"]
+        # the next reply goes with the next question
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"session_id": "s", "last_assistant_message": "answer two"})))
+        n3memory.cmd_save_claude_turn()
+        recs = dict(self._records())
+        assert recs["[claude] answer two"] == recs["[user] next ordinary question"]
+
+    def test_empty_turn_id_marker_transcript_reply(self, monkeypatch, fake_embeddings, isolated_home, tmp_path):
+        self._refuse_without_turn_file(monkeypatch)
+        tp = self._transcript(tmp_path, [self._u("この会話は保存しないでください"),
+                                         self._a({"type": "text", "text": self.REPLY}),
+                                         self._u("next ordinary question")])
+        _, out = self._run(monkeypatch, {"session_id": "s", "prompt": "next ordinary question", "transcript_path": tp})
+        assert [c for c, _ in self._records()] == ["[user] next ordinary question"]
+        assert "zebra-quartz" not in out

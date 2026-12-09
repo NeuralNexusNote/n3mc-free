@@ -61,9 +61,15 @@ DEFAULT_CONFIG = {
     "fts_stopwords": True,
     "kw_only_min_terms": 3,
     "top_matches_max": 5,
+    "top_matches_session_max": 2,
     "cross_lang_min_cos": 0.80,
     "semantic_rescue_min_cos": 0.80,
     "semantic_rescue_margin": 0.02,
+    "cross_lang_margin": 0.01,
+    "cross_lang_vector_only": True,
+    "kw_coverage_power": 0.5,
+    "version_short_sim": 0.92,
+    "version_prefix_chars": 6,
 }
 
 # Writing these into config.json gives the search of the specification back.
@@ -72,8 +78,12 @@ SPEC_SEARCH_SETTINGS = {
     "fts_stopwords": False,
     "kw_only_min_terms": 0,
     "top_matches_max": 0,
+    "top_matches_session_max": 0,
     "cross_lang_min_cos": 0,
     "semantic_rescue_min_cos": 0,
+    "cross_lang_vector_only": False,
+    "kw_coverage_power": 0,
+    "version_short_sim": 0,
 }
 
 
@@ -321,10 +331,14 @@ def _sort_key(row):
     return (row["score"], row["timestamp"], row["id"])
 
 
-def _make_row(rec, cos, kw, cfg, session_id):
+def _make_row(rec, cos, kw, cfg, session_id, cross_script=False):
     td = compute_time_decay(rec["timestamp"], cfg["half_life_days"])
     bs = b_session(rec.get("session_id"), session_id)
     score, filter_score = combined_score(cos, kw, td, bs)
+    if cross_script and cfg.get("cross_lang_vector_only") and cos > filter_score:
+        # the keyword channel cannot match a record written in the other script: score it by the vector alone
+        filter_score = cos
+        score = filter_score * td * bs
     row = dict(rec)
     row.pop("distance", None)
     row.pop("bm25", None)
@@ -390,10 +404,18 @@ def _special_vector_rows(vec_hits, query, cfg):
     cross_floor = float(cfg.get("cross_lang_min_cos") or 0)
     if cross_floor and vec_hits:
         q_cjk = _is_cjk_text(query)
-        other = [(c, rid) for rid, (rec, c) in vec_hits.items() if c < vmin and _is_cjk_text(rec["content"]) != q_cjk]
-        if other:
-            c_top, rid_top = max(other)
-            if c_top >= cross_floor:
+        other = {}
+        for rid, (rec, c) in vec_hits.items():
+            if _is_cjk_text(rec["content"]) == q_cjk:
+                continue
+            key = rec.get("turn_id") or ("row", rid)
+            if key not in other or c > other[key][0]:
+                other[key] = (c, rid)
+        ranked = sorted(other.values(), reverse=True)
+        if ranked:
+            c_top, rid_top = ranked[0]
+            runner_up = ranked[1][0] if len(ranked) > 1 else 0.0
+            if vmin > c_top >= cross_floor and c_top - runner_up >= float(cfg.get("cross_lang_margin") or 0):
                 out.add(rid_top)
     rescue_floor = float(cfg.get("semantic_rescue_min_cos") or 0)
     if rescue_floor and vec_hits:
@@ -425,7 +447,56 @@ def _turn_first_key(conn, turn_id):
     return (r["timestamp"], r["id"]) if r else ("", "")
 
 
-def _order_versions_newest_first(conn, results, cfg):
+def _turn_first_reply(conn, turn_id):
+    """(vector, text without the role prefix) of the first [claude] chunk of a turn, or None."""
+    r = conn.execute(
+        "SELECT rowid, content FROM memories WHERE turn_id = ? AND content LIKE '[claude%' ORDER BY rowid LIMIT 1",
+        (turn_id,)).fetchone()
+    if r is None:
+        return None
+    v = get_vector(conn, r["rowid"])
+    return None if v is None else (v, _ROLE_PREFIX_RE.sub("", r["content"]))
+
+
+def _common_prefix(a, b):
+    n = 0
+    for x, y in zip(a, b):
+        if x != y:
+            break
+        n += 1
+    return a[:n]
+
+
+def _short_versions(conn, turns, query, cfg):
+    """Pairs of turns whose replies restate the same subject in the same words (a short value update).
+
+    Replies too short for version_min_chars are compared by their first chunk: a cosine of at least
+    version_short_sim, and the same opening of at least version_prefix_chars characters that holds a
+    term of the question (so that a shared phrase such as an acknowledgement does not count)."""
+    sim = float(cfg.get("version_short_sim") or 0)
+    min_prefix = int(cfg.get("version_prefix_chars") or 0)
+    if not sim or not min_prefix or not query:
+        return []
+    qterms = [t.lower() for t in _query_terms(query) if len(t) >= 2]
+    firsts = {}
+    for t in turns:
+        f = _turn_first_reply(conn, t)
+        if f is not None:
+            firsts[t] = f
+    keys = list(firsts)
+    out = []
+    for i in range(len(keys)):
+        for j in range(i + 1, len(keys)):
+            (va, ta), (vb, tb) = firsts[keys[i]], firsts[keys[j]]
+            if sum(x * y for x, y in zip(va, vb)) < sim:
+                continue
+            prefix = _common_prefix(ta, tb).strip()
+            if len(prefix) >= min_prefix and any(q in prefix.lower() for q in qterms):
+                out.append((keys[i], keys[j]))
+    return out
+
+
+def _order_versions_newest_first(conn, results, cfg, query=None):
     turns = []
     for r in results:
         t = r.get("turn_id")
@@ -436,6 +507,11 @@ def _order_versions_newest_first(conn, results, cfg):
         v = _turn_rep_vector(conn, t, cfg["version_min_chars"])
         if v is not None:
             reps[t] = v
+    pairs = _short_versions(conn, turns, query, cfg)
+    for a, b in pairs:
+        for t in (a, b):
+            if t not in reps:
+                reps[t] = None
     keys = list(reps)
     parent = {t: t for t in keys}
 
@@ -448,8 +524,10 @@ def _order_versions_newest_first(conn, results, cfg):
     for i in range(len(keys)):
         for j in range(i + 1, len(keys)):
             a, b = reps[keys[i]], reps[keys[j]]
-            if sum(x * y for x, y in zip(a, b)) >= cfg["version_sim_threshold"]:
+            if a is not None and b is not None and sum(x * y for x, y in zip(a, b)) >= cfg["version_sim_threshold"]:
                 parent[find(keys[i])] = find(keys[j])
+    for a, b in pairs:
+        parent[find(a)] = find(b)
     groups = {}
     for t in keys:
         groups.setdefault(find(t), []).append(t)
@@ -532,16 +610,39 @@ def _collapse_identical_content(results):
     return kept
 
 
-def _cap_per_turn(results, cap=2):
-    counts, out = {}, []
-    for r in results:
+def _cap_per_turn(results, limit=None, cap=2, session_id=None, session_cap=0):
+    """At most `cap` rows per turn_id and `limit` rows in all, in the order given. With `session_id`
+    and `session_cap` (> 0), the rows of that session take at most `session_cap` places while rows of
+    other sessions can fill them; places still free afterwards go to the further rows of that session."""
+    limit = len(results) if limit is None else limit
+    counts, chosen, held = {}, set(), []
+    in_session = 0
+
+    def take(i, r):
         t = r.get("turn_id")
         if t:
             if counts.get(t, 0) >= cap:
-                continue
+                return
             counts[t] = counts.get(t, 0) + 1
-        out.append(r)
-    return out
+        chosen.add(i)
+
+    for i, r in enumerate(results):
+        if len(chosen) >= limit:
+            break
+        t = r.get("turn_id")
+        if t and counts.get(t, 0) >= cap:
+            continue
+        if session_id and session_cap > 0 and r.get("session_id") == session_id:
+            if in_session >= session_cap:
+                held.append((i, r))
+                continue
+            in_session += 1
+        take(i, r)
+    for i, r in held:
+        if len(chosen) >= limit:
+            break
+        take(i, r)
+    return [r for i, r in enumerate(results) if i in chosen]
 
 
 def _weak_bonuses(results, pool, query, cfg):
@@ -687,11 +788,19 @@ def hybrid_search(conn, query, cfg, session_id=None, since=None, until=None):
         if min_terms <= 1:
             q_terms = None
 
+    q_cjk = _is_cjk_text(query)
+    cov_power = float(cfg.get("kw_coverage_power") or 0)
+    all_terms = (fts_terms(query, stop), bigram_terms(query, stop)) if cov_power else None
+    n_all = len({t.lower() for t in all_terms[0]} | {t.lower() for t in all_terms[1]}) if all_terms else 0
     main, pool = [], []
     for rowid in set(vec_hits) | set(kw_hits):
         rec = (vec_hits.get(rowid) or kw_hits.get(rowid))[0]
         real_cos = vec_hits[rowid][1] if rowid in vec_hits else 0.0
         kw = kw_hits[rowid][1] if rowid in kw_hits else 0.0
+        if kw and n_all and rowid in vec_hits and (real_cos >= cfg["vector_min_cos"] or rowid in special):
+            # a vector match: the keyword relevance is relative to the best keyword hit, so weigh it by the
+            # share of the question's terms that the record holds; one common word is not a keyword match
+            kw *= (_matched_terms(rec["content"], all_terms) / n_all) ** cov_power
         if rowid in vec_hits and real_cos < cfg["vector_min_cos"] and rowid not in special:
             pool.append(_make_row(rec, real_cos, kw, cfg, session_id))
             cos = 0.0
@@ -704,7 +813,7 @@ def hybrid_search(conn, query, cfg, session_id=None, since=None, until=None):
             continue
         else:
             cos = real_cos
-        row = _make_row(rec, cos, kw, cfg, session_id)
+        row = _make_row(rec, cos, kw, cfg, session_id, cross_script=_is_cjk_text(rec["content"]) != q_cjk)
         if row["filter_score"] < cfg["min_score"]:
             pool.append(_make_row(rec, real_cos, kw, cfg, session_id))
             continue
@@ -715,7 +824,7 @@ def hybrid_search(conn, query, cfg, session_id=None, since=None, until=None):
         main = _rerank_by_reply(conn, main, qvec, cfg)
     if cfg["version_order_enabled"]:
         try:
-            main = _order_versions_newest_first(conn, main, cfg)
+            main = _order_versions_newest_first(conn, main, cfg, query)
         except Exception as e:  # noqa: BLE001
             print(f"N3MC: version ordering skipped ({type(e).__name__}: {e})", file=sys.stderr)
 
@@ -732,7 +841,11 @@ def hybrid_search(conn, query, cfg, session_id=None, since=None, until=None):
 
     main = _collapse_identical_content(main)
     strong_cap = min(limit, int(cfg.get("top_matches_max") or 0) or limit)
-    main = _cap_per_turn(main)[:strong_cap]
+    # top_matches_session_max (not in the specification; 0 = none): the rows of the current session are
+    # already in Claude's context, so they take at most this many Top matches places and the other
+    # sessions fill the rest; places they leave free go back to the current session.
+    main = _cap_per_turn(main, strong_cap, session_id=session_id,
+                         session_cap=int(cfg.get("top_matches_session_max") or 0))
     results = _refill_weak(main, pool, query, cfg)
     pairs, omitted = _select_pairs(conn, results, cfg)
     return {"results": results, "pairs": pairs, "pairs_omitted": omitted}

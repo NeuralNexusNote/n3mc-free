@@ -45,9 +45,24 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **A reply was saved twice when the session's turn_id file was missing** (removed by the 30-day clean-up, for
   example): the next prompt read the reply from the transcript and saved it again under a new turn_id. It is now
   skipped when the same session already holds it.
+- **The reply of a refused turn could still be kept.** Attached to the next prompt as `last_assistant_message`,
+  it was written to `audit.log` (only a credential in a string was checked there); and when the refused turn's
+  turn_id file could not be written, the next prompt saved that reply to the DB. The entry points and the
+  completion now use one rule: the reply is left out when its turn is excluded (also the empty turn_id) or when
+  its text holds a credential.
 - Search (code only, not in the spec): a question of 1 or 2 terms (`9464`) could never meet `kw_only_min_terms`
   3, so a record that holds the term was only a weak match; such a question now needs all of its terms (the fix of
   1.9.4, put back). The retrieval benchmark is unchanged.
+- Search (code only, not in the spec): `top_matches_session_max` (2), described in the README since 1.9.4, was
+  missing from the code; it is back. New settings: `cross_lang_margin` (0.01; the closest record in the other
+  language is taken only when it is ahead of the next one), `cross_lang_vector_only` (true; a record in the other
+  language is scored by the vector alone), `kw_coverage_power` (0.5; the keyword score of a vector match is
+  weighed by the share of the question's terms it holds), `version_short_sim` / `version_prefix_chars` (0.92 / 6;
+  short replies that restate the same subject count as versions, newest first). On the retrieval benchmark the
+  first place for questions asked in the other language went from 4 to 7 of 10, the newest version came first
+  in 4 of 4 (was 2), and unanswerable questions with a Top match went from 10 to 8 of 15 (unrelated ones from 2
+  to 0). On a second set of questions written separately, the newest version came first in 1 of 3 (was 0),
+  one question asked in the other language was no longer found, and the other results did not change.
 
 ### Removed
 - **The CPU cross-encoder rerank (specification §5, step 5b) and the judgement that gives no Top matches for a

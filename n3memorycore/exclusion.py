@@ -398,6 +398,19 @@ def is_turn_excluded(memory_dir, session_id, turn_id):
     return os.path.exists(_marker_path(memory_dir, session_id, turn_id))
 
 
+def reply_excluded(memory_dir, session_id, reply):
+    """The one rule for a reply (Stop, the entry point's audit line, the completion in --hook-submit).
+
+    The reply belongs to the turn named in turn_id_<session>.txt (the empty turn_id when there is no
+    file, which is what record_exclusion marks when it could not write the file); it is left out when
+    that turn is excluded, or when its text (a string or an array of text parts) holds a credential."""
+    turn_id = read_turn_id(memory_dir, session_id)
+    if is_turn_excluded(memory_dir, session_id, turn_id):
+        return True
+    text = extract_text(reply) if reply is not None else ""
+    return bool(text) and text_excluded(text)
+
+
 def record_exclusion(memory_dir, session_id):
     """Remember on disk that this turn is excluded, so the reply (another process, later) is left out too.
     Returns {"turn_id", "turn_id_written", "marker_written", "previous_turn_marked", "recorded"}."""
