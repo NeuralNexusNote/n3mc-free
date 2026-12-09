@@ -47,7 +47,27 @@ def fts_index_text(content: str) -> str:
     return _FTS_ROLE_PREFIX_RE.sub("", content, count=1).replace("[code omitted]", " ")
 
 
-def _build_fts_query(query: str) -> str:
+# English function words (articles, pronouns, auxiliaries, question words, ...). They are in most English
+# records, so a question made of them matched almost everything ("Who is the CEO of the company?" filled
+# Top matches with unrelated rows through `the` / `of` / `is`). Dropped from the keyword terms when
+# config "fts_stopwords" is true (a search improvement, not in the specification).
+EN_STOPWORDS = frozenset("""
+a an the and or but if of to in on at by for with from as into onto about over under than then
+so too very just is are was were be been being am do does did done have has had having it its
+this that these those there here what which who whom whose when where why how i we you he she
+they me us our ours your yours my mine their theirs his her hers them not no can could should
+would will shall may might must also any some all each such only own same other more most
+get got please tell know let lets
+""".split())
+
+
+def _drop_stopwords(terms):
+    kept = [t for t in terms if t.lower() not in EN_STOPWORDS]
+    return kept or terms  # a question made only of function words is searched as typed
+
+
+def fts_terms(query: str, stopwords: bool = False) -> list:
+    """The trigram search terms of the question (in order, de-duplicated, at most 40)."""
     terms, seen = [], set()
     for word in _FTS_PUNCT_RE.sub(" ", _FTS_CTRL_RE.sub(" ", query or "")).split():
         if len(word) > 3 and _CJK_CHAR_RE.search(word):
@@ -61,7 +81,13 @@ def _build_fts_query(query: str) -> str:
             if g not in seen:
                 seen.add(g)
                 terms.append(g)
-    terms = terms[:_FTS_MAX_TERMS]
+    if stopwords:
+        terms = _drop_stopwords(terms)
+    return terms[:_FTS_MAX_TERMS]
+
+
+def _build_fts_query(query: str, stopwords: bool = False) -> str:
+    terms = fts_terms(query, stopwords)
     if not terms:
         return ""
     return " OR ".join('"' + t.replace('"', '""') + '"' for t in terms)
@@ -90,7 +116,8 @@ def bigram_text(text: str) -> str:
     return " ".join(_bigram_words(strip_fts_punctuation(text)))
 
 
-def build_bigram_query(query: str) -> str:
+def bigram_terms(query: str, stopwords: bool = False) -> list:
+    """The bigram-index search terms of the question (in order, de-duplicated, at most 40)."""
     cleaned = _FTS_PUNCT_RE.sub(" ", _FTS_CTRL_RE.sub(" ", query or ""))
     terms, seen = [], set()
     for w in _bigram_words(cleaned):
@@ -102,7 +129,13 @@ def build_bigram_query(query: str) -> str:
     kept = [t for t in terms if not _HIRAGANA_ONLY_RE.match(t)]
     if kept:
         terms = kept
-    terms = terms[:_FTS_MAX_TERMS]
+    if stopwords:
+        terms = _drop_stopwords(terms)
+    return terms[:_FTS_MAX_TERMS]
+
+
+def build_bigram_query(query: str, stopwords: bool = False) -> str:
+    terms = bigram_terms(query, stopwords)
     if not terms:
         return ""
     return " OR ".join('"' + t.replace('"', '""') + '"' for t in terms)
@@ -439,9 +472,9 @@ def _search_fts_table(conn, table, match, limit, since, until) -> list:
     return [_row_to_dict(r) for r in rows]
 
 
-def search_fts(conn, query, limit=100, since=None, until=None) -> list:
-    return _search_fts_table(conn, "memories_fts", _build_fts_query(query), limit, since, until)
+def search_fts(conn, query, limit=100, since=None, until=None, stopwords=False) -> list:
+    return _search_fts_table(conn, "memories_fts", _build_fts_query(query, stopwords), limit, since, until)
 
 
-def search_fts_bigram(conn, query, limit=100, since=None, until=None) -> list:
-    return _search_fts_table(conn, "memories_fts_bi", build_bigram_query(query), limit, since, until)
+def search_fts_bigram(conn, query, limit=100, since=None, until=None, stopwords=False) -> list:
+    return _search_fts_table(conn, "memories_fts_bi", build_bigram_query(query, stopwords), limit, since, until)

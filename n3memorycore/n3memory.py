@@ -75,8 +75,10 @@ START_FAILED_RETRY_SECONDS = 300
 SERVER_LOG_MAX_BYTES = 1024 * 1024
 AUDIT_ROTATE_BYTES = 50 * 1024 * 1024
 HOOK_TIMEOUT_SECONDS = 120
+HOOK_SAVE_BUDGET_SECONDS = 60   # after this, a hook writes the remaining chunks without an embedding
 AGENT_NAME = "claude-code"
 PROCESS_SESSION_ID = str(uuid.uuid4())
+_PROCESS_START = time.monotonic()
 
 _SYSTEM_PROMPT_PREFIXES = exclusion.SYSTEM_PROMPT_PREFIXES
 _extract_text = exclusion.extract_text
@@ -88,10 +90,11 @@ _QUICK_CHECK_DONE = {"v": False}
 _PROJECT = {"name": None}
 
 _INT_KEYS = {"context_max_chars", "server_port", "search_result_limit", "pair_top_n", "pair_max_chars", "search_query_max_chars",
-             "version_min_chars", "min_results"}
+             "version_min_chars", "min_results", "kw_only_min_terms", "top_matches_max"}
 _UNCHECKED_KEYS = {"owner_id", "local_id", "connect_server_port", "connect_server_root"}
 _UNIT_KEYS = {"min_score", "vector_min_cos", "relative_min_score_ratio", "version_sim_threshold", "reply_sim_alpha",
-              "reply_sim_floor", "weak_related_bonus"}
+              "reply_sim_floor", "weak_related_bonus", "cross_lang_min_cos", "semantic_rescue_min_cos",
+              "semantic_rescue_margin"}
 
 
 # ---------------------------------------------------------------- audit log / notices
@@ -246,7 +249,7 @@ def _config_value_ok(key, value):
         return 1 <= value <= 1365
     if key in ("pair_top_n", "pair_max_chars", "search_query_max_chars", "version_min_chars"):
         return value >= 1
-    if key == "min_results":
+    if key in ("min_results", "kw_only_min_terms", "top_matches_max"):
         return value >= 0
     if key == "context_max_chars":
         return 2000 <= value <= 10000
@@ -257,6 +260,13 @@ def _config_value_ok(key, value):
     if key in _UNIT_KEYS:
         return 0 <= value <= 1
     return True
+
+
+def _decode_config(raw):
+    """config.json as text. Windows editors and PowerShell may write a BOM (UTF-8) or UTF-16: read those too."""
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return raw.decode("utf-16")
+    return raw.decode("utf-8-sig")
 
 
 def _read_config_file():
@@ -272,7 +282,7 @@ def _read_config_file():
         try:
             with open(CONFIG_FILE, "rb") as f:
                 raw = f.read()
-            return json.loads(raw.decode("utf-8")), raw
+            return json.loads(_decode_config(raw)), raw
         except (OSError, ValueError) as e:  # UnicodeDecodeError is a ValueError
             last = e
             if i + 1 < attempts:
@@ -403,7 +413,7 @@ def compute_code_version(config_bytes=None):
         except OSError:
             config_bytes = b""
     try:
-        canonical = json.dumps(json.loads(config_bytes.decode("utf-8")), sort_keys=True).encode("utf-8")
+        canonical = json.dumps(json.loads(_decode_config(config_bytes)), sort_keys=True).encode("utf-8")
     except ValueError:
         canonical = config_bytes
     h.update(canonical)
@@ -1661,13 +1671,34 @@ def _search_text(query, session_id, since, until, cfg, dedupe=False, extra_notic
                                  max_chars=max_chars)
 
 
+def _elapsed_seconds():
+    """Seconds since this process started (the hook's own clock)."""
+    return time.monotonic() - _PROCESS_START
+
+
 def _save_chunks(role, text, turn_id, session_id, cfg):
-    """Purify the whole message, split it, and save every chunk as [role] / [role i/N]."""
+    """Purify the whole message, split it, and save every chunk as [role] / [role i/N] (hooks only).
+
+    Once HOOK_SAVE_BUDGET_SECONDS have passed since the process started, the remaining chunks are written
+    straight to SQLite without an embedding, so that a very long message does not run into the hook's
+    time limit; the per-turn repair adds their vectors later. In connected mode this folder's DB is not
+    used, so the chunks keep going to the connected server."""
     body = purify_text(text or "")
     chunks = chunk_text(body)
     if not chunks:
         return []
-    return [_save_record(rec, AGENT_NAME, turn_id, session_id, cfg) for rec in add_chunk_prefixes(chunks, role)]
+    connected = _connection_mode(cfg)[0] == "connected"
+    statuses, direct = [], 0
+    for rec in add_chunk_prefixes(chunks, role):
+        if not connected and _elapsed_seconds() > HOOK_SAVE_BUDGET_SECONDS:
+            statuses.append(_buffer_direct(rec, AGENT_NAME, turn_id, session_id, cfg))
+            direct += 1
+        else:
+            statuses.append(_save_record(rec, AGENT_NAME, turn_id, session_id, cfg))
+    if direct:
+        print(f"N3MC: {direct} of {len(statuses)} chunk(s) were written without an embedding to stay within the "
+              f"hook's time limit; the next turns add their vectors.", file=sys.stderr)
+    return statuses
 
 
 def _session_arg(session_id):
@@ -1764,6 +1795,30 @@ def _read_prev_reply(transcript_path, current_text):
     return None
 
 
+def _reply_already_saved(reply, session_id, tgt):
+    """True when this folder's DB already holds the first record the reply would produce, in the same session.
+
+    Used only when the session has no turn_id file: the Stop hook may have saved the reply under its own
+    turn_id. When the DB cannot be read (or in connected mode) the answer is False: a duplicate is better
+    than a loss."""
+    if not session_id or tgt.get("mode") != "standalone" or not os.path.exists(DB_PATH):
+        return False
+    chunks = chunk_text(purify_text(reply or ""))
+    if not chunks:
+        return False
+    first = purify_text(add_chunk_prefixes(chunks, "claude")[0])
+    try:
+        conn = sqlite3.connect(DB_PATH, timeout=5)
+        try:
+            row = conn.execute("SELECT 1 FROM memories WHERE session_id = ? AND content = ? LIMIT 1",
+                               (session_id, first)).fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+    return row is not None
+
+
 # ---------------------------------------------------------------- hook commands
 
 def _project_folder(event):
@@ -1840,7 +1895,7 @@ def cmd_hook_submit():
             if (exclusion.is_turn_excluded(MEMORY_DIR, session_id, prev_turn) if prev_turn else False) \
                     or exclusion.text_excluded(prev_text):
                 extra_notices.append(exclusion.EXCLUDED_NOTICE)
-            else:
+            elif prev_turn or not _reply_already_saved(prev_text, sid, tgt):
                 _save_chunks("claude", prev_text, prev_turn or str(uuid.uuid4()), sid, cfg)
     except Exception as e:  # noqa: BLE001
         print(f"N3MC: saving the previous reply failed ({type(e).__name__}: {e})", file=sys.stderr)

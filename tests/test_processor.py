@@ -71,6 +71,17 @@ class TestPurification:
     def test_no_code_block_unchanged(self):
         assert p.purify_text("plain text") == "plain text"
 
+    def test_many_unclosed_fences_stay_fast(self):
+        import time
+        src = "```a\n" * 50000
+        t = time.perf_counter()
+        assert p.purify_text(src) == src
+        assert time.perf_counter() - t < 2.0
+
+    def test_longer_unclosed_fence_after_shorter_one_still_closes(self):
+        src = "````x\nprose\n```y\ncode\n```\nend"
+        assert p.purify_text(src) == "````x\nprose\n[code omitted]\nend"
+
     def test_backticks_in_prose_are_not_a_fence(self):
         src = "To start a block type ``` then the language\nSome explanation that matters.\n```python\nprint(1)\n```\nAfter."
         assert p.purify_text(src) == ("To start a block type ``` then the language\nSome explanation that matters.\n"

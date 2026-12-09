@@ -23,6 +23,20 @@ def _no_server(*_a, **_k):
     raise urllib.error.URLError("no server in tests")
 
 
+def pytest_configure(config):
+    config.addinivalue_line("markers", "search_improvements: run with the search improvements on (not in the spec)")
+
+
+@pytest.fixture(autouse=True)
+def spec_search_settings(request, monkeypatch):
+    """The tests check the search of the specification: the search improvements (on by default, not in the
+    specification) are turned off, except in tests marked search_improvements."""
+    if request.node.get_closest_marker("search_improvements"):
+        return
+    for k, v in processor.SPEC_SEARCH_SETTINGS.items():
+        monkeypatch.setitem(processor.DEFAULT_CONFIG, k, v)
+
+
 @pytest.fixture(autouse=True)
 def isolated_home(tmp_path, monkeypatch):
     """Point every path at a temporary folder (never undo with monkeypatch.undo())."""

@@ -98,27 +98,48 @@ _LINE_BREAKS_RE = re.compile("[  \u0085\x0b\x0c\x1c\x1d\x1e]")
 
 _JP_SUBJECT = (
     "会話|やり取り|やりとり|内容|発言|返答|回答|メッセージ|話|これ|それ|ここ|以降|今回|やりとりの内容"
+    "|この件|その件|本件"
 )
+_JP_SUBJECT_RE = re.compile(rf"(?:{_JP_SUBJECT})(?:は|を|も)")
+_JP_REQUEST_TAIL = r"(?:ください|下さい|くれ|ほしい|欲しい|ね|よ)?"
 _JP_REFUSE = (
     r"(?:やめて(?:ください|下さい|くれ|ほしい|欲しい)?|しないで(?:ください|下さい|くれ|ほしい|欲しい|ね|よ)?"
-    r"|してほしくない|しないでほしい|はいらない|は不要(?:です)?|禁止)"
+    r"|してほしくない|しないでほしい|はいらない|は不要(?:です)?|不要(?:です)?|禁止)"
 )
 _JP_END = r"(?=$|[\s。.!！?？、,」])"
+# A bare "記録しないで" with no subject that points at the conversation, followed by "、" and another
+# instruction ("ログは記録しないで、標準出力に出して"), is about something else.
+_JP_BARE_REFUSAL = 1
+# "保存もしないで" far from its subject ("この件は内緒にして、保存もしないで"): a refusal only when a subject
+# that points at the conversation comes earlier in the same sentence.
+_JP_SUBJECT_EARLIER = 4
 _JP_PATTERNS = [
     re.compile(rf"(?:{_JP_SUBJECT})(?:の|を|は|も)?(?:保存|記録|記憶|メモリ)(?:は|を|も)?{_JP_REFUSE}{_JP_END}"),
-    re.compile(rf"(?:覚えないで|覚えておかないで|記憶しないで|記録しないで)(?:ください|下さい|くれ|ほしい|ね|よ)?{_JP_END}"),
-    re.compile(r"(?:オフレコ|ここだけの話)"),
+    re.compile(rf"(?:覚えないで|覚えておかないで|記憶しないで|記録しないで){_JP_REQUEST_TAIL}{_JP_END}"),
+    re.compile(
+        r"(?<![「『\"'“‘`])(?:オフレコ|ここだけの話)"
+        rf"(?:で|だ|です|なんだ|に(?:して|で)|(?:ね|よ)?{_JP_END})"
+    ),
     re.compile(rf"(?:{_JP_SUBJECT})(?:は|を|も)?(?:覚えなくて(?:いい|もいい|よい|結構)|忘れて(?:ください|下さい)?){_JP_END}"),
+    re.compile(rf"(?:保存|記録|記憶)(?:も|は)?しないで{_JP_REQUEST_TAIL}{_JP_END}"),
+    re.compile(
+        rf"(?:{_JP_SUBJECT})(?:の|を|は|も)?(?:メモリ|記憶|記録)(?:に|へ|には|にも)"
+        rf"(?:残さないで|入れないで){_JP_REQUEST_TAIL}{_JP_END}"
+    ),
 ]
+_JP_REQUEST_ONLY_RE = re.compile(r"^[、,]\s*(?:お願い(?:します|しますね|ね)?|頼む|頼みます|よろしく(?:お願いします)?)?\s*(?:[。！？!?\n]|$)")
 _EN_LEAD = r"(?:^|[.!?\n;:,]\s*)(?:(?:please|kindly|and|also|just|now)\s+)*"
 _EN_PATTERNS = [
     re.compile(
         _EN_LEAD
         + r"(?:do\s*n't|do\s+not|never|stop)\s+(?:saving|recording|remembering|storing|logging|save|record|remember|store|log)\s+"
-        r"(?:this|that|these|those|it|my|our|any|anything|the\s+(?:conversation|chat|message|reply|response|session))\b",
+        r"(?:this|that|these|those|it|my|our|any|anything|the)"
+        r"(?:\s+(?:conversation|chat|message|messages|reply|response|session|exchange|part))?"
+        r"(?:\s+(?:in|to|into)\s+(?:your\s+|the\s+)?(?:memory|memories))?"
+        r"(?:\s*,?\s*please)?\s*(?=$|[.!?;:\n])",
         re.I,
     ),
-    re.compile(r"\boff\s+the\s+record\b", re.I),
+    re.compile(r"(?<!['\"“‘`])\boff\s+the\s+record\b(?!['\"”’`]|\s+means?\b)", re.I),
     re.compile(
         r"\b(?:i|we)\s+(?:do\s*n't|do\s+not)\s+want\s+(?:this|that|it|the\s+(?:conversation|chat|message|reply|response))\s+"
         r"(?:to\s+be\s+)?(?:saved|recorded|remembered|stored|logged)\b",
@@ -137,7 +158,43 @@ def is_save_refusal(text):
     t = _normalize_for_refusal(text)
     if not t.strip():
         return False
-    return any(p.search(t) for p in _JP_PATTERNS) or any(p.search(t) for p in _EN_PATTERNS)
+    for i, p in enumerate(_JP_PATTERNS):
+        for m in p.finditer(t):
+            if _jp_not_a_refusal(t, m.end()):
+                continue
+            if i in (_JP_BARE_REFUSAL, _JP_SUBJECT_EARLIER):
+                has_subject = bool(_JP_SUBJECT_RE.search(_jp_sentence_before(t, m.start())))
+                if i == _JP_SUBJECT_EARLIER and not has_subject:
+                    continue
+                rest = t[m.end():]
+                if (i == _JP_BARE_REFUSAL and not has_subject and rest[:1] in ("、", ",")
+                        and not _JP_REQUEST_ONLY_RE.match(rest)):
+                    continue
+            return True
+    return any(p.search(t) for p in _EN_PATTERNS)
+
+
+# A Japanese refusal phrase that is reported speech (「…しないでほしい、とユーザーに言われたら」) or part of a
+# request about code (「保存しないで、…返すように直して」) is not a refusal of this conversation.
+_JP_REPORTED_RE = re.compile(r"^[、,]?\s*(?:と|って)")
+_JP_SENTENCE_END_RE = re.compile(r"[。！？!?\n]")
+
+
+def _jp_sentence_before(text, start):
+    """The part of the sentence that comes before position start."""
+    head = text[:start]
+    m = None
+    for m in _JP_SENTENCE_END_RE.finditer(head):
+        pass
+    return head[m.end():] if m else head
+
+
+def _jp_not_a_refusal(text, end):
+    rest = text[end:]
+    if _JP_REPORTED_RE.match(rest):
+        return True
+    m = _JP_SENTENCE_END_RE.search(rest)
+    return "ように" in (rest[: m.start()] if m else rest)
 
 
 # ---------------------------------------------------------------- credentials
@@ -149,14 +206,18 @@ _TOKEN_RES = [
     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
     re.compile(r"\bAIza[0-9A-Za-z_\-]{30,}"),
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{20,}"),
+    re.compile(r"\bglpat-[A-Za-z0-9_\-]{20,}"),
 ]
 _BEARER_RE = re.compile(r"\bBearer\s+([A-Za-z0-9._~+/\-]{16,}=*)")
 _ASSIGN_RE = re.compile(
     r"(?<![A-Za-z0-9])[\"'`]?"
-    r"(api[_-]?key|access[_-]?token|auth[_-]?token|secret(?:[_-]?key)?|client[_-]?secret|password|passwd|パスワード|暗証番号)"
+    r"(api[_-]?key|access[_-]?token|auth[_-]?token|secret(?:[_-]?access)?(?:[_-]?key)?|client[_-]?secret|password|passwd|token|パスワード|暗証番号)"
     r"[\"'`]?\s*[:=：＝]\s*[\"'`]?([^\s\"'`,;}\]]+)",
     re.I,
 )
+# <scheme>://<user>:<password>@<host>
+_URL_PASSWORD_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9+.\-]*://[^\s:/@]+:([^\s/@]+)@[^\s/@]+")
 _DUMMY_RE = re.compile(r"^(?:[xX*•・.\-_#]{4,}|<.*>|\{\{.*\}\}|\$\{?.*|%.*%|\.\.\.)$")
 
 
@@ -164,7 +225,33 @@ def _same_char(s):
     return len(set(s)) <= 1
 
 
-def _looks_secret(value):
+_IDENT = r"[A-Za-z_][A-Za-z0-9_]*"
+# A code expression, not a password: a call or a subscript (hash_password(pw), token_response[, Optional[str),
+# a dotted name (settings.SECRET_KEY, args.password), or a literal None/null/True/False/undefined in an
+# argument list (None):, None,).
+_CALL_OR_INDEX_RE = re.compile(rf"^{_IDENT}(?:\.{_IDENT})*[(\[]")
+_DOTTED_RE = re.compile(rf"^{_IDENT}(?:\.{_IDENT})+[,):]*$")
+_LITERAL_RE = re.compile(r"^(?:None|null|True|False|undefined)[):,]")
+_UPPER_NAME_RE = re.compile(r"^[A-Z_]+$")
+_JP_TEXT_RE = re.compile(r"[぀-ヿ㐀-䶿一-鿿]")
+
+
+def _key_norm(s):
+    return re.sub(r"[_\-]", "", s or "").lower()
+
+
+def _is_code_or_text(v, key=None):
+    """True for a value that is code, a placeholder name or a sentence rather than a secret."""
+    if _CALL_OR_INDEX_RE.match(v) or _DOTTED_RE.match(v) or _LITERAL_RE.match(v):
+        return True
+    if key and _key_norm(v.rstrip(",):;")) == _key_norm(key):
+        return True
+    if _UPPER_NAME_RE.match(v):
+        return True
+    return bool(_JP_TEXT_RE.search(v))
+
+
+def _looks_secret(value, key=None):
     v = value.strip()
     if len(v) < 6:
         return False
@@ -172,6 +259,10 @@ def _looks_secret(value):
         return False
     low = v.lower()
     if low.startswith(("os.environ", "process.env", "getenv", "env[", "env.")) or "environ" in low and "(" in low:
+        return False
+    if re.search(r"getenv\s*\(|environ\b|process\.env\b|\$env:", low):
+        return False
+    if _is_code_or_text(v, key):
         return False
     if any(c.isdigit() for c in v):
         return True
@@ -198,7 +289,10 @@ def has_credential(text):
         if _looks_secret(m.group(1)) or len(m.group(1)) >= 16:
             return True
     for m in _ASSIGN_RE.finditer(text):
-        if _looks_secret(m.group(2)):
+        if _looks_secret(m.group(2), m.group(1)):
+            return True
+    for m in _URL_PASSWORD_RE.finditer(text):
+        if _looks_secret(m.group(1)):
             return True
     return False
 
@@ -242,8 +336,9 @@ def event_has_credential(event, skip_keys=("last_assistant_message",)):
 
 
 def text_excluded(text):
-    """The same two rules for any single text (a reply, a previous reply from the transcript)."""
-    return is_save_refusal(text) or has_credential(text)
+    """The rule for a reply (this turn's, or a previous one from the transcript): a credential drops it.
+    A save refusal is a rule for the user's prompt only, so a reply that talks about saving is kept."""
+    return has_credential(text)
 
 
 def prompt_excluded(event):

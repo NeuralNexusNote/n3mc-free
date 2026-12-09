@@ -204,7 +204,9 @@ class TestExclusion:
     @pytest.mark.parametrize("text", [
         "この会話の保存はやめてください", "覚えないでください", "Please don’t save this reply", "off the record: the plan",
         "Please do not save this conversation.", "これは記録しないでください",
-        "first line Don't save this message",
+        "first line Don't save this message", "これはオフレコでお願いします", "ここだけの話だけど、",
+        "Don't remember this, please.", "Please don't save this conversation in your memory.",
+        "これを保存しないで、次の質問ですが",
     ])
     def test_refusals_are_detected(self, text):
         assert exclusion.is_save_refusal(text)
@@ -212,6 +214,11 @@ class TestExclusion:
     @pytest.mark.parametrize("text", [
         "この関数は結果を保存しないで返すように直して", "Why does the hook never save the reply when the server is down?",
         "保存の仕組みを教えて", "How do I stop saving files twice?", "ok",
+        "オフレコの判定の正規表現を直して", "『ここだけの話』という表現の意味は？", "Explain what 'off the record' means",
+        "What does off the record mean?", "それを保存しないで、メモリ上で処理するように直して",
+        "In the test, do not save it to disk; use a temp dir.", "Don't log anything to stdout in the hook.",
+        "メッセージの記録はしないでほしい、とユーザーに言われたらどう判定する？",
+        "Don't save it to the repo, add it to .gitignore.",
     ])
     def test_ordinary_text_is_not_a_refusal(self, text):
         assert not exclusion.is_save_refusal(text)
@@ -220,6 +227,7 @@ class TestExclusion:
         "-----BEGIN RSA PRIVATE KEY-----", "token sk-abcdefghijklmnopqrstuvwxyz123456", "ghp_" + "a1" * 15,
         "AKIA" + "ABCDEFGHIJKLMNOP", "Authorization: Bearer abcdefghijklmnop1234567890", 'api_key = "Abc123xyz"',
         '{"password": "Zk3!rt9"}', "パスワード: abc12345", "secret=`s3cr3tValue`", "access_token: AbCdEf",
+        "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "DB_PASSWORD=hunter2xyz",
     ])
     def test_credentials_are_detected(self, text):
         assert exclusion.has_credential(text)
@@ -227,9 +235,15 @@ class TestExclusion:
     @pytest.mark.parametrize("text", [
         "the password: required field is missing", "api_key: string in the OpenAPI schema", "export KEY=$API_KEY",
         'password = "xxxxxx"', "API key: 環境変数から読みます", "password: ${DB_PASSWORD}", "ok", "Bearer token",
+        "secret_access_key: required", "the secret access key is rotated monthly",
+        'api_key = os.getenv("OPENAI_API_KEY")', "token = System.getenv(\"TOKEN\")", "secret: $env:MY_SECRET",
     ])
     def test_not_credentials(self, text):
         assert not exclusion.has_credential(text)
+
+    def test_a_reply_is_dropped_only_for_a_credential(self):
+        assert not exclusion.text_excluded("Don't save it to the repo; add it to .gitignore. This is off the record.")
+        assert exclusion.text_excluded('api_key = "Abc123xyz"')
 
     def test_refused_turn_is_excluded_everywhere(self, monkeypatch, fake_embeddings, isolated_home):
         _, out = self.run_hook(monkeypatch, {"session_id": "s", "prompt": "この会話の保存はやめてください"})

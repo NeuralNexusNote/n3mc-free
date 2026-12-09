@@ -533,6 +533,13 @@ class TestConfig:
         assert n3memory._load_config()["server_port"] == 18999
         assert "config_unreadable" not in n3memory._read_notices()
 
+    @pytest.mark.parametrize("encoding", ["utf-8-sig", "utf-16"])
+    def test_config_with_a_bom_or_utf16_is_read(self, isolated_home, encoding):
+        path = isolated_home["home"] / "config.json"
+        path.write_text('{"server_port": 18999}', encoding=encoding)
+        assert n3memory._load_config()["server_port"] == 18999
+        assert "config_unreadable" not in n3memory._read_notices()
+
     def test_wrong_types_and_ranges_are_ignored_per_key(self, isolated_home):
         bad = {"search_query_max_chars": 2000.0, "half_life_days": 0, "server_port": 70000, "min_score": 1.5,
                "min_results": -1, "search_result_limit": 1366, "vector_min_cos": "0.83", "pair_top_n": 5}
@@ -1088,3 +1095,143 @@ class TestContextLimit:
             assert "context_max_chars" in n3memory._read_notices()["config_type"]["message"]
         (isolated_home["home"] / "config.json").write_text(json.dumps({"context_max_chars": 10000}), encoding="utf-8")
         assert n3memory._load_config()["context_max_chars"] == 10000
+
+
+# ---------------------------------------------------------------- second review: exclusion, long messages, duplicates
+
+from n3memorycore import exclusion  # noqa: E402
+
+
+class TestCodeIsNotACredential:
+    @pytest.mark.parametrize("text", [
+        "password: Optional[str] = None", "secret = settings.SECRET_KEY",
+        'access_token = token_response["access_token"]', 'api_key = "YOUR_API_KEY"',
+        'password = input("Password: ")', "client_secret=client_secret,", "password=hash_password(pw)",
+        'auth_token = request.headers.get("Authorization")', "password = getpass.getpass()",
+        'api_key = config["api_key"]', "パスワード：忘れた場合はリセットしてください",
+        "secret = secrets.token_urlsafe(32)", "password = models.CharField(max_length=128)",
+        'password = self.cleaned_data["password"]', "auth_token = generate_token(user)", "password=args.password",
+        "api_key=self.api_key,", 'password = request.form["password"]', "def login(username, password=None):",
+        'access_token=resp.json()["access_token"]', "password: z.string().min(8)", "secret = os.urandom(32)",
+        "auth_token: Optional[str] = None,", "password = db.Column(db.String(128))",
+    ])
+    def test_code_lines_are_saved(self, text):
+        assert not exclusion.has_credential(text)
+
+    @pytest.mark.parametrize("text", [
+        "password = hunter2abc", "API_KEY=sk-proj-abcdefghijklmnopqrstuvwx",
+        "export GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123",
+        "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abc.def",
+        "aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "-----BEGIN OPENSSH PRIVATE KEY-----",
+        '"client_secret": "GOCSPX-abcdefghijklmnop"', "ANTHROPIC_API_KEY=sk-ant-api03-AbCdEfGhIjKlMnOpQrStUv",
+        "DB_PASSWORD=Xk9mQ2vLp7", "パスワード: Xk9mQ2vLp7", "AKIAIOSFODNN7EXAMPLE", "password = P@ss.word1",
+    ])
+    def test_secrets_are_still_detected(self, text):
+        assert exclusion.has_credential(text)
+
+
+class TestMoreCredentials:
+    @pytest.mark.parametrize("text", [
+        "token: xox" + "b-123456789012-abcdefghijklmnopqrstuvwx", "gl" + "pat-AbCdEfGhIjKlMnOpQrSt",  # split: no token-shaped literal
+        "DATABASE_URL=postgres://app:S3cretPw9@db.example.com/app", 'token = "a8f5f167f44f4964e6c998dee827110c"',
+        "TOKEN=a8f5f167f44f4964e6c998dee827110c",
+    ])
+    def test_detected(self, text):
+        assert exclusion.has_credential(text)
+
+    @pytest.mark.parametrize("text", [
+        "max_tokens=4096", "token = tokenizer(text)", "token = line.split()[0]", "token: string",
+        "next_token = None", "postgres://localhost:5432/app", "https://user@example.com/path",
+        "The token: required field is missing",
+    ])
+    def test_not_detected(self, text):
+        assert not exclusion.has_credential(text)
+
+
+class TestSaveRefusalReview2:
+    @pytest.mark.parametrize("text", [
+        "今の内容はメモリに残さないで", "以降の会話は記録不要です", "これは記憶に入れないでください",
+        "この件は内緒にして、保存もしないで", "これは記録しないで、お願いします", "don't log it",
+    ])
+    def test_refusals(self, text):
+        assert exclusion.is_save_refusal(text)
+
+    @pytest.mark.parametrize("text", [
+        "ログは記録しないで、標準出力に出して", "この関数の結果は保存しないでください", "変更は保存しないでね",
+        "そのファイルは忘れてください", "内容の記録は不要です、とドキュメントに書いて",
+        "ここでファイルを保存しないでください", "条件は保存しないで",
+    ])
+    def test_not_refusals(self, text):
+        assert not exclusion.is_save_refusal(text)
+
+
+class TestLongMessageBudget:
+    LONG = " ".join(f"Sentence number {i} talks about the deployment plan." for i in range(40))
+
+    def test_chunks_past_the_budget_are_written_without_vectors(self, monkeypatch, fake_embeddings, cfg):
+        monkeypatch.setattr(n3memory, "HOOK_SAVE_BUDGET_SECONDS", 0)
+        monkeypatch.setattr(n3memory, "_save_record", lambda *a, **k: pytest.fail("the server path was used"))
+        statuses = n3memory._save_chunks("user", self.LONG, "turn-1", "s", cfg)
+        n = len(statuses)
+        assert n > 1 and statuses == ["ok"] * n
+        c = d.get_connection(n3memory.DB_PATH)
+        try:
+            rows = c.execute("SELECT content, turn_id FROM memories ORDER BY rowid").fetchall()
+            assert [r["content"].split("]")[0] + "]" for r in rows] == [f"[user {i}/{n}]" for i in range(1, n + 1)]
+            assert {r["turn_id"] for r in rows} == {"turn-1"}
+            assert len(d.find_unindexed_memories(c)) == n
+            n3memory._repair(c, cfg)
+            assert d.find_unindexed_memories(c) == []
+        finally:
+            c.close()
+
+    def test_within_the_budget_the_server_path_is_used(self, monkeypatch, cfg):
+        calls = []
+        monkeypatch.setattr(n3memory, "_save_record", lambda rec, *a, **k: calls.append(rec) or "ok")
+        n3memory._save_chunks("user", self.LONG, "turn-1", "s", cfg)
+        assert len(calls) > 1
+
+    def test_connected_mode_keeps_sending(self, monkeypatch, cfg):
+        calls = []
+        monkeypatch.setattr(n3memory, "HOOK_SAVE_BUDGET_SECONDS", 0)
+        monkeypatch.setattr(n3memory, "_connection_mode", lambda c: ("connected", (18599, "/x")))
+        monkeypatch.setattr(n3memory, "_save_record", lambda rec, *a, **k: calls.append(rec) or "ok")
+        monkeypatch.setattr(n3memory, "_buffer_direct", lambda *a, **k: pytest.fail("direct write in connected mode"))
+        n3memory._save_chunks("user", self.LONG, "turn-1", "s", cfg)
+        assert len(calls) > 1
+
+
+class TestNoDuplicateReplyWithoutTurnFile:
+    _run = TestHookSubmit._run
+    _transcript = TestHookSubmit._transcript
+    _u = TestHookSubmit._u
+    _a = TestHookSubmit._a
+
+    def _replies(self):
+        c = d.get_connection(n3memory.DB_PATH)
+        try:
+            return [r["content"] for r in d.get_all_memories(c) if r["content"].startswith("[claude")]
+        finally:
+            c.close()
+
+    def _stop(self, monkeypatch, reply):
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"session_id": "s", "last_assistant_message": reply})))
+        n3memory.cmd_save_claude_turn()
+
+    def _second(self, monkeypatch, tmp_path):
+        tp = self._transcript(tmp_path, [self._u("first question"), self._a({"type": "text", "text": "the answer"}),
+                                         self._u("second question")])
+        self._run(monkeypatch, {"session_id": "s", "prompt": "second question", "transcript_path": tp})
+
+    def test_reply_saved_by_stop_is_not_saved_again(self, monkeypatch, fake_embeddings, tmp_path):
+        self._run(monkeypatch, {"session_id": "s", "prompt": "first question"})
+        self._stop(monkeypatch, "the answer")
+        os.remove(n3memory.exclusion.turn_id_path(n3memory.MEMORY_DIR, "s"))
+        self._second(monkeypatch, tmp_path)
+        assert self._replies() == ["[claude] the answer"]
+
+    def test_reply_missing_from_the_db_is_saved(self, monkeypatch, fake_embeddings, tmp_path):
+        self._run(monkeypatch, {"session_id": "s", "prompt": "first question"})
+        os.remove(n3memory.exclusion.turn_id_path(n3memory.MEMORY_DIR, "s"))
+        self._second(monkeypatch, tmp_path)
+        assert self._replies() == ["[claude] the answer"]

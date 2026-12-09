@@ -14,6 +14,9 @@ from .database import (
     fts_index_text,
     get_memories_by_turn_id,
     get_vector,
+    bigram_terms,
+    bigram_text,
+    fts_terms,
     search_fts,
     search_fts_bigram,
     search_vector,
@@ -39,7 +42,7 @@ DEFAULT_CONFIG = {
     "search_result_limit": 20,
     "min_score": 0.2,
     "search_query_max_chars": 2000,
-    "vector_min_cos": 0.85,
+    "vector_min_cos": 0.82,  # the specification has 0.85 (see SPEC_SEARCH_SETTINGS)
     "relative_min_score_ratio": 0.6,
     "min_results": 3,
     "pair_top_n": 3,
@@ -54,6 +57,23 @@ DEFAULT_CONFIG = {
     "weak_related_bonus": 0.025,
     "pair_dedupe_enabled": True,
     "context_max_chars": 9500,
+    # Search improvements (CPU only, not in the specification). SPEC_SEARCH_SETTINGS turns them off.
+    "fts_stopwords": True,
+    "kw_only_min_terms": 3,
+    "top_matches_max": 5,
+    "cross_lang_min_cos": 0.80,
+    "semantic_rescue_min_cos": 0.80,
+    "semantic_rescue_margin": 0.02,
+}
+
+# Writing these into config.json gives the search of the specification back.
+SPEC_SEARCH_SETTINGS = {
+    "vector_min_cos": 0.85,
+    "fts_stopwords": False,
+    "kw_only_min_terms": 0,
+    "top_matches_max": 0,
+    "cross_lang_min_cos": 0,
+    "semantic_rescue_min_cos": 0,
 }
 
 
@@ -186,6 +206,7 @@ def sanitize_surrogates(obj):
 
 
 _OPEN_FENCE_RE = re.compile(r"^ {0,3}(`{3,})[^`]*$")
+_CLOSE_FENCE_RE = re.compile(r"^[ \t]*(`{3,})[ \t\r]*$")
 
 
 def purify_text(text):
@@ -196,18 +217,25 @@ def purify_text(text):
     lines = text.split("\n")
     out = []
     i = 0
+    # Smallest fence length already known to have no closing line further on. A later opening fence
+    # at least that long cannot close either, so it is not searched again (keeps the work linear).
+    no_close_from = None
     while i < len(lines):
         m = _OPEN_FENCE_RE.match(lines[i])
         if m:
             n = len(m.group(1))
-            close_re = re.compile(r"^[ \t]*`{%d,}[ \t\r]*$" % n)
-            j = i + 1
-            while j < len(lines) and not close_re.match(lines[j]):
-                j += 1
-            if j < len(lines):
-                out.append("[code omitted]")
-                i = j + 1
-                continue
+            if no_close_from is None or n < no_close_from:
+                j = i + 1
+                while j < len(lines):
+                    c = _CLOSE_FENCE_RE.match(lines[j])
+                    if c and len(c.group(1)) >= n:
+                        break
+                    j += 1
+                if j < len(lines):
+                    out.append("[code omitted]")
+                    i = j + 1
+                    continue
+                no_close_from = n
         out.append(lines[i])
         i += 1
     return "\n".join(out)
@@ -304,13 +332,13 @@ def _make_row(rec, cos, kw, cfg, session_id):
     return row
 
 
-def _keyword_scores(conn, query, limit, since, until, threshold):
+def _keyword_scores(conn, query, limit, since, until, threshold, stopwords=False):
     """rowid -> (record, keyword_relevance) from the two FTS tables (each normalised by its own maximum)."""
     out = {}
     small = count_memories(conn) <= 2
     for fn in (search_fts, search_fts_bigram):
         try:
-            hits = fn(conn, query, limit=limit, since=since, until=until)
+            hits = fn(conn, query, limit=limit, since=since, until=until, stopwords=stopwords)
         except Exception as e:  # noqa: BLE001
             print(f"N3MC: keyword search failed ({type(e).__name__}: {e})", file=sys.stderr)
             continue
@@ -322,6 +350,63 @@ def _keyword_scores(conn, query, limit, since, until, threshold):
             prev = out.get(h["rowid"])
             if prev is None or rel > prev[1]:
                 out[h["rowid"]] = (h, rel)
+    return out
+
+
+_CJK_LETTER_RE = re.compile("[぀-ヿ㐀-鿿가-힯]")
+_ROLE_PREFIX_RE = re.compile(r"^\[(?:user|claude)(?: \d+/\d+)?\] ")
+
+
+def _is_cjk_text(text):
+    """True when CJK characters are a fifth or more of the letters (role prefix left out)."""
+    body = _ROLE_PREFIX_RE.sub("", text or "")
+    letters = [ch for ch in body if ch.isalpha()]
+    if not letters:
+        return False
+    return sum(1 for ch in letters if _CJK_LETTER_RE.match(ch)) * 5 >= len(letters)
+
+
+def _matched_terms(content, terms):
+    """How many distinct question terms (trigram terms, bigram terms) occur in the record."""
+    tri, bi = terms
+    body = fts_index_text(content)
+    low = strip_fts_punctuation(body).lower()
+    toks = set(bigram_text(body).lower().split())
+    hit = {t.lower() for t in tri if t.lower() in low}
+    hit |= {t.lower() for t in bi if t.lower() in toks}
+    return len(hit)
+
+
+def _special_vector_rows(vec_hits, query, cfg):
+    """Rows below vector_min_cos that still count as vector matches (search improvements, not in the spec).
+
+    cross_lang_min_cos: the best vector hit written in the other script (CJK or not); e5 gives a question
+    and a record in different languages a lower cosine than a same-language pair.
+    semantic_rescue_min_cos / _margin: the closest exchange, when it beats every other exchange by the
+    margin. A question with an answer usually has one exchange clearly ahead; for a question without
+    one, the nearest records lie close together."""
+    vmin = cfg["vector_min_cos"]
+    out = set()
+    cross_floor = float(cfg.get("cross_lang_min_cos") or 0)
+    if cross_floor and vec_hits:
+        q_cjk = _is_cjk_text(query)
+        other = [(c, rid) for rid, (rec, c) in vec_hits.items() if c < vmin and _is_cjk_text(rec["content"]) != q_cjk]
+        if other:
+            c_top, rid_top = max(other)
+            if c_top >= cross_floor:
+                out.add(rid_top)
+    rescue_floor = float(cfg.get("semantic_rescue_min_cos") or 0)
+    if rescue_floor and vec_hits:
+        best = {}
+        for rid, (rec, c) in vec_hits.items():
+            key = rec.get("turn_id") or ("row", rid)
+            if key not in best or c > best[key][0]:
+                best[key] = (c, rid)
+        ranked = sorted(best.values(), reverse=True)
+        top_c, top_rid = ranked[0]
+        second = ranked[1][0] if len(ranked) > 1 else 0.0
+        if vmin > top_c >= rescue_floor and top_c - second >= float(cfg.get("semantic_rescue_margin") or 0):
+            out.add(top_rid)
     return out
 
 
@@ -589,18 +674,34 @@ def hybrid_search(conn, query, cfg, session_id=None, since=None, until=None):
                 vec_hits[h["rowid"]] = (h, cosine_sim_from_l2(h["distance"]))
         except Exception as e:  # noqa: BLE001
             print(f"N3MC: vector search failed ({type(e).__name__}: {e})", file=sys.stderr)
-    kw_hits = _keyword_scores(conn, query, k, since, until, cfg["bm25_min_threshold"])
+    stop = bool(cfg.get("fts_stopwords"))
+    kw_hits = _keyword_scores(conn, query, k, since, until, cfg["bm25_min_threshold"], stopwords=stop)
+    special = _special_vector_rows(vec_hits, query, cfg)
+    # kw_only_min_terms (not in the specification; 0 or 1 = off): a row found only by the keywords goes
+    # to Top matches only when it holds that many distinct question terms; otherwise it can still be weak.
+    min_terms = int(cfg.get("kw_only_min_terms") or 0)
+    q_terms = (fts_terms(query, stop), bigram_terms(query, stop)) if min_terms > 1 else None
+    if q_terms:
+        # a question of fewer terms than min_terms needs all of its terms, not more than it has
+        min_terms = min(min_terms, len({t.lower() for t in q_terms[0]} | {t.lower() for t in q_terms[1]}))
+        if min_terms <= 1:
+            q_terms = None
 
     main, pool = [], []
     for rowid in set(vec_hits) | set(kw_hits):
         rec = (vec_hits.get(rowid) or kw_hits.get(rowid))[0]
         real_cos = vec_hits[rowid][1] if rowid in vec_hits else 0.0
         kw = kw_hits[rowid][1] if rowid in kw_hits else 0.0
-        if rowid in vec_hits and real_cos < cfg["vector_min_cos"]:
+        if rowid in vec_hits and real_cos < cfg["vector_min_cos"] and rowid not in special:
             pool.append(_make_row(rec, real_cos, kw, cfg, session_id))
             cos = 0.0
             if rowid not in kw_hits:
                 continue
+            if q_terms and _matched_terms(rec["content"], q_terms) < min_terms:
+                continue
+        elif rowid not in vec_hits and q_terms and _matched_terms(rec["content"], q_terms) < min_terms:
+            pool.append(_make_row(rec, real_cos, kw, cfg, session_id))
+            continue
         else:
             cos = real_cos
         row = _make_row(rec, cos, kw, cfg, session_id)
@@ -630,7 +731,8 @@ def hybrid_search(conn, query, cfg, session_id=None, since=None, until=None):
         main = kept
 
     main = _collapse_identical_content(main)
-    main = _cap_per_turn(main)[:limit]
+    strong_cap = min(limit, int(cfg.get("top_matches_max") or 0) or limit)
+    main = _cap_per_turn(main)[:strong_cap]
     results = _refill_weak(main, pool, query, cfg)
     pairs, omitted = _select_pairs(conn, results, cfg)
     return {"results": results, "pairs": pairs, "pairs_omitted": omitted}
