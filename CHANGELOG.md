@@ -38,7 +38,9 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   URL (`postgres://app:S3cretPw9@db.example.com/app`), and assignments to `token` or a name that ends in `token`
   (`GITHUB_TOKEN=…`; not `max_tokens`). A password inside a sentence (`my password is …`) is still not detected.
 - **Save refusals**: `ログは記録しないで、標準出力に出して` is no longer a refusal; `今の内容はメモリに残さないで`,
-  `以降の会話は記録不要です`, `これは記憶に入れないでください` and `この件は内緒にして、保存もしないで` now are.
+  `以降の会話は記録不要です`, `これは記憶に入れないでください` and `この件は内緒にして、保存もしないで` now are,
+  and so are `保存はやめてください` (a sentence that is only the request), `今のは忘れて。` and
+  `Please forget what I just said`. `変更は保存しないでね` is not. N3MC Pro and MCP Pro use the same rule.
 - **A very long message could pass the hook's 120-second limit** (one chunk is embedded at a time, about 0.19
   seconds each), and the chunks not yet saved were kept only in `audit.log`. After 60 seconds the hooks now write
   the remaining chunks straight to the DB without an embedding; the per-turn repair adds the vectors later.

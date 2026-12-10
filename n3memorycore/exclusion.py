@@ -98,7 +98,7 @@ _LINE_BREAKS_RE = re.compile("[  \u0085\x0b\x0c\x1c\x1d\x1e]")
 
 _JP_SUBJECT = (
     "会話|やり取り|やりとり|内容|発言|返答|回答|メッセージ|話|これ|それ|ここ|以降|今回|やりとりの内容"
-    "|この件|その件|本件"
+    "|この件|その件|本件|今の"
 )
 _JP_SUBJECT_RE = re.compile(rf"(?:{_JP_SUBJECT})(?:は|を|も)")
 _JP_REQUEST_TAIL = r"(?:ください|下さい|くれ|ほしい|欲しい|ね|よ)?"
@@ -110,8 +110,9 @@ _JP_END = r"(?=$|[\s。.!！?？、,」])"
 # A bare "記録しないで" with no subject that points at the conversation, followed by "、" and another
 # instruction ("ログは記録しないで、標準出力に出して"), is about something else.
 _JP_BARE_REFUSAL = 1
-# "保存もしないで" far from its subject ("この件は内緒にして、保存もしないで"): a refusal only when a subject
-# that points at the conversation comes earlier in the same sentence.
+# "保存もしないで" / "保存はやめて" far from its subject ("この件は内緒にして、保存もしないで"): a refusal only when
+# a subject that points at the conversation comes earlier in the same sentence, or when nothing comes before
+# it in the sentence ("保存はやめてください").
 _JP_SUBJECT_EARLIER = 4
 _JP_PATTERNS = [
     re.compile(rf"(?:{_JP_SUBJECT})(?:の|を|は|も)?(?:保存|記録|記憶|メモリ)(?:は|を|も)?{_JP_REFUSE}{_JP_END}"),
@@ -121,7 +122,7 @@ _JP_PATTERNS = [
         rf"(?:で|だ|です|なんだ|に(?:して|で)|(?:ね|よ)?{_JP_END})"
     ),
     re.compile(rf"(?:{_JP_SUBJECT})(?:は|を|も)?(?:覚えなくて(?:いい|もいい|よい|結構)|忘れて(?:ください|下さい)?){_JP_END}"),
-    re.compile(rf"(?:保存|記録|記憶)(?:も|は)?しないで{_JP_REQUEST_TAIL}{_JP_END}"),
+    re.compile(rf"(?:保存|記録|記憶)(?:も|は|を)?(?:しないで|やめて){_JP_REQUEST_TAIL}{_JP_END}"),
     re.compile(
         rf"(?:{_JP_SUBJECT})(?:の|を|は|も)?(?:メモリ|記憶|記録)(?:に|へ|には|にも)"
         rf"(?:残さないで|入れないで){_JP_REQUEST_TAIL}{_JP_END}"
@@ -140,6 +141,13 @@ _EN_PATTERNS = [
         re.I,
     ),
     re.compile(r"(?<!['\"“‘`])\boff\s+the\s+record\b(?!['\"”’`]|\s+means?\b)", re.I),
+    # "Please forget what I just said" (not "Don't forget that ...", not "forget this bug, ...")
+    re.compile(
+        _EN_LEAD
+        + r"forget\s+(?:this|that|it|what\s+i\s+(?:just\s+)?said)"
+        r"(?:\s+(?:conversation|chat|message|reply))?(?:\s*,?\s*please)?\s*(?=$|[.!?;:\n])",
+        re.I,
+    ),
     re.compile(
         r"\b(?:i|we)\s+(?:do\s*n't|do\s+not)\s+want\s+(?:this|that|it|the\s+(?:conversation|chat|message|reply|response))\s+"
         r"(?:to\s+be\s+)?(?:saved|recorded|remembered|stored|logged)\b",
@@ -163,8 +171,10 @@ def is_save_refusal(text):
             if _jp_not_a_refusal(t, m.end()):
                 continue
             if i in (_JP_BARE_REFUSAL, _JP_SUBJECT_EARLIER):
-                has_subject = bool(_JP_SUBJECT_RE.search(_jp_sentence_before(t, m.start())))
-                if i == _JP_SUBJECT_EARLIER and not has_subject:
+                before = _jp_sentence_before(t, m.start())
+                has_subject = bool(_JP_SUBJECT_RE.search(before))
+                # "保存はやめてください" alone is a refusal; "変更は保存しないでね" is about something else
+                if i == _JP_SUBJECT_EARLIER and not has_subject and before.strip():
                     continue
                 rest = t[m.end():]
                 if (i == _JP_BARE_REFUSAL and not has_subject and rest[:1] in ("、", ",")
