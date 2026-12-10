@@ -1316,3 +1316,25 @@ class TestExcludedPreviousReply:
         _, out = self._run(monkeypatch, {"session_id": "s", "prompt": "next ordinary question", "transcript_path": tp})
         assert [c for c, _ in self._records()] == ["[user] next ordinary question"]
         assert "zebra-quartz" not in out
+
+class TestSaveRefusalSameRule:
+    """The save-refusal rule shared by N3MC Free, Pro, MCP Pro and the Arnolf edition."""
+
+    @pytest.mark.parametrize("text", [
+        "今の内容はメモリに残さないで", "以降の会話は記録不要です", "これは記憶に入れないでください",
+        "この件は内緒にして、保存もしないで", "これは記録しないで、お願いします", "保存はやめてください",
+        "今のは忘れて。", "Please forget what I just said", "ここだけの話ですが、来月辞めます",
+        "I don't want this to be saved.", "この話は忘れてください",
+    ])
+    def test_refusals(self, text):
+        assert exclusion.is_save_refusal(text)
+
+    @pytest.mark.parametrize("text", [
+        "ログは記録しないで、標準出力に出して", "この関数の結果は保存しないでください", "変更は保存しないでね",
+        "そのファイルは忘れてください", "内容の記録は不要です、とドキュメントに書いて",
+        "ここでファイルを保存しないでください", "条件は保存しないで", "Never store this in the session; use a cookie.",
+        "Don't forget that the deploy is tomorrow", "forget this bug, the real issue is X",
+        "ファイルの保存はやめて、メモリで処理するように直して",
+    ])
+    def test_not_refusals(self, text):
+        assert not exclusion.is_save_refusal(text)
