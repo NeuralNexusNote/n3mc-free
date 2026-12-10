@@ -448,14 +448,14 @@ def _turn_first_key(conn, turn_id):
 
 
 def _turn_first_reply(conn, turn_id):
-    """(vector, text without the role prefix) of the first [claude] chunk of a turn, or None."""
+    """(vector, text without the role prefix, length of the stored chunk) of the first [claude] chunk, or None."""
     r = conn.execute(
         "SELECT rowid, content FROM memories WHERE turn_id = ? AND content LIKE '[claude%' ORDER BY rowid LIMIT 1",
         (turn_id,)).fetchone()
     if r is None:
         return None
     v = get_vector(conn, r["rowid"])
-    return None if v is None else (v, _ROLE_PREFIX_RE.sub("", r["content"]))
+    return None if v is None else (v, _ROLE_PREFIX_RE.sub("", r["content"]), len(r["content"]))
 
 
 def _common_prefix(a, b):
@@ -475,6 +475,7 @@ def _short_versions(conn, turns, query, cfg):
     term of the question (so that a shared phrase such as an acknowledgement does not count)."""
     sim = float(cfg.get("version_short_sim") or 0)
     min_prefix = int(cfg.get("version_prefix_chars") or 0)
+    min_chars = int(cfg.get("version_min_chars") or 0)
     if not sim or not min_prefix or not query:
         return []
     qterms = [t.lower() for t in _query_terms(query) if len(t) >= 2]
@@ -487,7 +488,9 @@ def _short_versions(conn, turns, query, cfg):
     out = []
     for i in range(len(keys)):
         for j in range(i + 1, len(keys)):
-            (va, ta), (vb, tb) = firsts[keys[i]], firsts[keys[j]]
+            (va, ta, la), (vb, tb, lb) = firsts[keys[i]], firsts[keys[j]]
+            if la >= min_chars and lb >= min_chars:
+                continue  # long replies are compared by _turn_rep_vector at version_sim_threshold only
             if sum(x * y for x, y in zip(va, vb)) < sim:
                 continue
             prefix = _common_prefix(ta, tb).strip()

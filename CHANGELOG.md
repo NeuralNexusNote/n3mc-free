@@ -41,6 +41,15 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `以降の会話は記録不要です`, `これは記憶に入れないでください` and `この件は内緒にして、保存もしないで` now are,
   and so are `保存はやめてください` (a sentence that is only the request), `今のは忘れて。` and
   `Please forget what I just said`. `変更は保存しないでね` is not. N3MC Pro and MCP Pro use the same rule.
+- **Exclusion rules, second pass**: `変更内容は保存しないでください`, `エラーメッセージは記録しないでください`,
+  `それは忘れて、Bでやって` and `Forget it.` (never mind) are no longer save refusals (a subject must be a word of
+  its own; a bare refusal phrase after another topic is about that topic). Type annotations such as
+  `password: SecretStr` and `Bearer YOUR_ACCESS_TOKEN_HERE` are no longer credentials. Detected now:
+  `PGPASSWORD=…`, `DB_PASS=…`, `MYSQL_PWD=…`, `--password …`, `Authorization: Basic …`, Stripe `sk_live_…`,
+  Hugging Face `hf_…` and JSON Web Tokens. A long paste could make the checks take minutes (a URL pattern and
+  the Japanese sentence search grew with the square of the length); they are linear now. When only the previous
+  reply is dropped, the notice now says so (`The previous reply was not saved to memory …`) instead of saying
+  that this turn was excluded.
 - **A very long message could pass the hook's 120-second limit** (one chunk is embedded at a time, about 0.19
   seconds each), and the chunks not yet saved were kept only in `audit.log`. After 60 seconds the hooks now write
   the remaining chunks straight to the DB without an embedding; the per-turn repair adds the vectors later.

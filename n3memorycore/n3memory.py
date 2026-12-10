@@ -1895,7 +1895,7 @@ def cmd_hook_submit():
         if prev_text and prev_text.strip():
             # the same rule as Stop and the entry point (the empty turn_id's marker counts too)
             if exclusion.reply_excluded(MEMORY_DIR, session_id, prev_text):
-                extra_notices.append(exclusion.EXCLUDED_NOTICE)
+                extra_notices.append(exclusion.PREV_REPLY_NOTICE)
             elif prev_turn or not _reply_already_saved(prev_text, sid, tgt):
                 _save_chunks("claude", prev_text, prev_turn or str(uuid.uuid4()), sid, cfg)
     except Exception as e:  # noqa: BLE001
