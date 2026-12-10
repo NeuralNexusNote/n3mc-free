@@ -3,6 +3,8 @@
 Standard library only (this module is imported by the hook entry points before anything else).
 """
 
+import base64
+import bisect
 import hashlib
 import json
 import os
@@ -13,6 +15,7 @@ import uuid
 SYSTEM_PROMPT_PREFIXES = ("<task-notification>", "<agent-message from=", "<system-reminder>")
 
 EXCLUDED_NOTICE = "This turn was excluded from memory (a save refusal or a credential was detected)."
+PREV_REPLY_NOTICE = "The previous reply was not saved to memory (its turn was excluded, or it held a credential)."
 EXCLUSION_UNRECORDED_NOTICE = (
     "The exclusion of this turn could not be recorded (the data folder could not be written), "
     "so its reply may still be saved. Check that the N3MC data folder is writable."
@@ -100,7 +103,9 @@ _JP_SUBJECT = (
     "会話|やり取り|やりとり|内容|発言|返答|回答|メッセージ|話|これ|それ|ここ|以降|今回|やりとりの内容"
     "|この件|その件|本件|今の"
 )
-_JP_SUBJECT_RE = re.compile(rf"(?:{_JP_SUBJECT})(?:は|を|も)")
+# A subject is a word of its own: "内容" of "変更内容" and "メッセージ" of "エラーメッセージ" point at something else.
+_JP_SUBJECT_START = r"(?<![一-鿿々〆ァ-ヿー])"
+_JP_SUBJECT_RE = re.compile(rf"{_JP_SUBJECT_START}(?:{_JP_SUBJECT})(?:は|を|も)")
 _JP_REQUEST_TAIL = r"(?:ください|下さい|くれ|ほしい|欲しい|ね|よ)?"
 _JP_REFUSE = (
     r"(?:やめて(?:ください|下さい|くれ|ほしい|欲しい)?|しないで(?:ください|下さい|くれ|ほしい|欲しい|ね|よ)?"
@@ -114,21 +119,23 @@ _JP_BARE_REFUSAL = 1
 # a subject that points at the conversation comes earlier in the same sentence, or when nothing comes before
 # it in the sentence ("保存はやめてください").
 _JP_SUBJECT_EARLIER = 4
+# "それは忘れて、Bでやって" drops an idea, not this conversation: "忘れて" followed by "、" and another instruction.
+_JP_FORGET = 3
 _JP_PATTERNS = [
-    re.compile(rf"(?:{_JP_SUBJECT})(?:の|を|は|も)?(?:保存|記録|記憶|メモリ)(?:は|を|も)?{_JP_REFUSE}{_JP_END}"),
+    re.compile(rf"{_JP_SUBJECT_START}(?:{_JP_SUBJECT})(?:の|を|は|も)?(?:保存|記録|記憶|メモリ)(?:は|を|も)?{_JP_REFUSE}{_JP_END}"),
     re.compile(rf"(?:覚えないで|覚えておかないで|記憶しないで|記録しないで){_JP_REQUEST_TAIL}{_JP_END}"),
     re.compile(
         r"(?<![「『\"'“‘`])(?:オフレコ|ここだけの話)"
         rf"(?:で|だ|です|なんだ|に(?:して|で)|(?:ね|よ)?{_JP_END})"
     ),
-    re.compile(rf"(?:{_JP_SUBJECT})(?:は|を|も)?(?:覚えなくて(?:いい|もいい|よい|結構)|忘れて(?:ください|下さい)?){_JP_END}"),
+    re.compile(rf"{_JP_SUBJECT_START}(?:{_JP_SUBJECT})(?:は|を|も)?(?:覚えなくて(?:いい|もいい|よい|結構)|忘れて(?:ください|下さい)?){_JP_END}"),
     re.compile(rf"(?:保存|記録|記憶)(?:も|は|を)?(?:しないで|やめて){_JP_REQUEST_TAIL}{_JP_END}"),
     re.compile(
-        rf"(?:{_JP_SUBJECT})(?:の|を|は|も)?(?:メモリ|記憶|記録)(?:に|へ|には|にも)"
+        rf"{_JP_SUBJECT_START}(?:{_JP_SUBJECT})(?:の|を|は|も)?(?:メモリ|記憶|記録)(?:に|へ|には|にも)"
         rf"(?:残さないで|入れないで){_JP_REQUEST_TAIL}{_JP_END}"
     ),
 ]
-_JP_REQUEST_ONLY_RE = re.compile(r"^[、,]\s*(?:お願い(?:します|しますね|ね)?|頼む|頼みます|よろしく(?:お願いします)?)?\s*(?:[。！？!?\n]|$)")
+_JP_REQUEST_ONLY_RE = re.compile(r"[、,]\s*(?:お願い(?:します|しますね|ね)?|頼む|頼みます|よろしく(?:お願いします)?)?\s*(?:[。！？!?\n]|$)")
 _EN_LEAD = r"(?:^|[.!?\n;:,]\s*)(?:(?:please|kindly|and|also|just|now)\s+)*"
 _EN_PATTERNS = [
     re.compile(
@@ -141,11 +148,12 @@ _EN_PATTERNS = [
         re.I,
     ),
     re.compile(r"(?<!['\"“‘`])\boff\s+the\s+record\b(?!['\"”’`]|\s+means?\b)", re.I),
-    # "Please forget what I just said" (not "Don't forget that ...", not "forget this bug, ...")
+    # "Please forget what I just said", "forget this conversation" (not "Forget it." = never mind, not
+    # "Don't forget that ...", not "forget this bug, ...")
     re.compile(
         _EN_LEAD
-        + r"forget\s+(?:this|that|it|what\s+i\s+(?:just\s+)?said)"
-        r"(?:\s+(?:conversation|chat|message|reply))?(?:\s*,?\s*please)?\s*(?=$|[.!?;:\n])",
+        + r"forget\s+(?:what\s+i\s+(?:just\s+)?said|(?:this|that|our|my)\s+(?:conversation|chat|message|reply))"
+        r"(?:\s*,?\s*please)?\s*(?=$|[.!?;:\n])",
         re.I,
     ),
     re.compile(
@@ -166,19 +174,20 @@ def is_save_refusal(text):
     t = _normalize_for_refusal(text)
     if not t.strip():
         return False
+    pos = _Positions(t)
     for i, p in enumerate(_JP_PATTERNS):
         for m in p.finditer(t):
-            if _jp_not_a_refusal(t, m.end()):
+            if _JP_REPORTED_RE.match(t, m.end()) or pos.youni_in_sentence_after(m.end()):
+                continue
+            followed = t[m.end():m.end() + 1] in ("、", ",") and not _JP_REQUEST_ONLY_RE.match(t, m.end())
+            if i == _JP_FORGET and followed:
                 continue
             if i in (_JP_BARE_REFUSAL, _JP_SUBJECT_EARLIER):
-                before = _jp_sentence_before(t, m.start())
-                has_subject = bool(_JP_SUBJECT_RE.search(before))
-                # "保存はやめてください" alone is a refusal; "変更は保存しないでね" is about something else
-                if i == _JP_SUBJECT_EARLIER and not has_subject and before.strip():
-                    continue
-                rest = t[m.end():]
-                if (i == _JP_BARE_REFUSAL and not has_subject and rest[:1] in ("、", ",")
-                        and not _JP_REQUEST_ONLY_RE.match(rest)):
+                start = pos.sentence_start(m.start())
+                has_subject = pos.subject_between(start, m.start())
+                # "保存はやめてください" / "覚えないでください" alone are refusals; "変更は保存しないでね" and
+                # "エラーメッセージは記録しないでください" are about something else
+                if not has_subject and (pos.text_between(start, m.start()) or (i == _JP_BARE_REFUSAL and followed)):
                     continue
             return True
     return any(p.search(t) for p in _EN_PATTERNS)
@@ -186,25 +195,45 @@ def is_save_refusal(text):
 
 # A Japanese refusal phrase that is reported speech (「…しないでほしい、とユーザーに言われたら」) or part of a
 # request about code (「保存しないで、…返すように直して」) is not a refusal of this conversation.
-_JP_REPORTED_RE = re.compile(r"^[、,]?\s*(?:と|って)")
+_JP_REPORTED_RE = re.compile(r"[、,]?\s*(?:と|って)")
 _JP_SENTENCE_END_RE = re.compile(r"[。！？!?\n]")
+_NON_SPACE_RE = re.compile(r"\S")
 
 
-def _jp_sentence_before(text, start):
-    """The part of the sentence that comes before position start."""
-    head = text[:start]
-    m = None
-    for m in _JP_SENTENCE_END_RE.finditer(head):
-        pass
-    return head[m.end():] if m else head
+class _Positions:
+    """Positions found once per text (sentence ends, "ように", subjects, visible characters), so that every
+    check of a match is a binary search and the whole judgement stays linear in the length of the text."""
 
+    def __init__(self, t):
+        self.ends = [m.end() for m in _JP_SENTENCE_END_RE.finditer(t)]
+        self.youni = [m.start() for m in re.finditer("ように", t)]
+        self.subjects = [(m.start(), m.end()) for m in _JP_SUBJECT_RE.finditer(t)]
+        self.subject_starts = [a for a, _ in self.subjects]
+        self.visible = [m.start() for m in _NON_SPACE_RE.finditer(t)]
 
-def _jp_not_a_refusal(text, end):
-    rest = text[end:]
-    if _JP_REPORTED_RE.match(rest):
-        return True
-    m = _JP_SENTENCE_END_RE.search(rest)
-    return "ように" in (rest[: m.start()] if m else rest)
+    def sentence_start(self, at):
+        k = bisect.bisect_right(self.ends, at)
+        return self.ends[k - 1] if k else 0
+
+    def _sentence_end(self, at):
+        k = bisect.bisect_left(self.ends, at + 1)
+        return self.ends[k] - 1 if k < len(self.ends) else float("inf")
+
+    def youni_in_sentence_after(self, at):
+        k = bisect.bisect_left(self.youni, at)
+        return k < len(self.youni) and self.youni[k] < self._sentence_end(at)
+
+    def subject_between(self, start, end):
+        k = bisect.bisect_left(self.subject_starts, start)
+        while k < len(self.subjects) and self.subjects[k][0] < end:
+            if self.subjects[k][1] <= end:
+                return True
+            k += 1
+        return False
+
+    def text_between(self, start, end):
+        k = bisect.bisect_left(self.visible, start)
+        return k < len(self.visible) and self.visible[k] < end
 
 
 # ---------------------------------------------------------------- credentials
@@ -218,16 +247,31 @@ _TOKEN_RES = [
     re.compile(r"\bAIza[0-9A-Za-z_\-]{30,}"),
     re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{20,}"),
     re.compile(r"\bglpat-[A-Za-z0-9_\-]{20,}"),
+    re.compile(r"\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}"),
+    re.compile(r"\bhf_[A-Za-z0-9]{30,}"),
+    re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"),
 ]
 _BEARER_RE = re.compile(r"\bBearer\s+([A-Za-z0-9._~+/\-]{16,}=*)")
+# Authorization: Basic <base64 of user:password>
+_BASIC_RE = re.compile(r"\bBasic\s+([A-Za-z0-9+/]{12,}={0,2})(?![A-Za-z0-9+/=])")
+# The key word may end a longer name (PGPASSWORD=, DB_PASSWORD=, GITHUB_TOKEN=); "pass" and "pwd" only as a
+# word of their own or after "_" (DB_PASS=, MYSQL_PWD=), so that "bypass" is not a key.
 _ASSIGN_RE = re.compile(
-    r"(?<![A-Za-z0-9])[\"'`]?"
-    r"(api[_-]?key|access[_-]?token|auth[_-]?token|secret(?:[_-]?access)?(?:[_-]?key)?|client[_-]?secret|password|passwd|token|パスワード|暗証番号)"
-    r"[\"'`]?\s*[:=：＝]\s*[\"'`]?([^\s\"'`,;}\]]+)",
+    r"[\"'`]?"
+    r"(api[_-]?key|access[_-]?token|auth[_-]?token|secret(?:[_-]?access)?(?:[_-]?key)?|client[_-]?secret|password|passwd|token"
+    r"|(?:(?<=_)|(?<![A-Za-z0-9]))(?:pass|pwd)|パスワード|暗証番号)"
+    r"[\"'`]?\s*(?P<sep>[:=：＝])\s*[\"'`]?([^\s\"'`,;}\]]+)",
     re.I,
 )
-# <scheme>://<user>:<password>@<host>
-_URL_PASSWORD_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9+.\-]*://[^\s:/@]+:([^\s/@]+)@[^\s/@]+")
+# --password <value>, --token=<value> on a command line
+_FLAG_RE = re.compile(
+    r"(?<![A-Za-z0-9\-])--?(password|passwd|pwd|token|api-key|apikey|secret)(?:=|\s+)[\"']?([^\s\"']+)", re.I)
+# <scheme>://<user>:<password>@<host>; the look-behind and the bounded lengths keep it linear in time
+_URL_PASSWORD_RE = re.compile(
+    r"(?<![A-Za-z0-9+.\-])[A-Za-z][A-Za-z0-9+.\-]{0,30}://[^\s:/@]{1,256}:([^\s/@]{1,256})@")
+# A type annotation after ":" (password: SecretStr, token: AccessToken): two or more capitalised words of three
+# or more letters, no digit
+_TYPE_NAME_RE = re.compile(r"^(?:[A-Z][a-z]{2,}){2,}$")
 _DUMMY_RE = re.compile(r"^(?:[xX*•・.\-_#]{4,}|<.*>|\{\{.*\}\}|\$\{?.*|%.*%|\.\.\.)$")
 
 
@@ -261,7 +305,7 @@ def _is_code_or_text(v, key=None):
     return bool(_JP_TEXT_RE.search(v))
 
 
-def _looks_secret(value, key=None):
+def _looks_secret(value, key=None, code_check=True):
     v = value.strip()
     if len(v) < 6:
         return False
@@ -272,7 +316,7 @@ def _looks_secret(value, key=None):
         return False
     if re.search(r"getenv\s*\(|environ\b|process\.env\b|\$env:", low):
         return False
-    if _is_code_or_text(v, key):
+    if code_check and _is_code_or_text(v, key):
         return False
     if any(c.isdigit() for c in v):
         return True
@@ -296,9 +340,23 @@ def has_credential(text):
             if not _same_char(body.split("-", 1)[-1].split("_")[-1]):
                 return True
     for m in _BEARER_RE.finditer(text):
-        if _looks_secret(m.group(1)) or len(m.group(1)) >= 16:
+        # a JWT is dotted, so the code-expression rule is not used; a placeholder name still is not a token
+        if not _UPPER_NAME_RE.match(m.group(1)) and _looks_secret(m.group(1), code_check=False):
+            return True
+    for m in _BASIC_RE.finditer(text):
+        try:
+            decoded = base64.b64decode(m.group(1), validate=True).decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if ":" in decoded and _looks_secret(decoded.split(":", 1)[1], code_check=False):
             return True
     for m in _ASSIGN_RE.finditer(text):
+        value = m.group(3)
+        if m.group("sep") in ":：" and _TYPE_NAME_RE.match(value.rstrip("),;:")):
+            continue
+        if _looks_secret(value, m.group(1)):
+            return True
+    for m in _FLAG_RE.finditer(text):
         if _looks_secret(m.group(2), m.group(1)):
             return True
     for m in _URL_PASSWORD_RE.finditer(text):

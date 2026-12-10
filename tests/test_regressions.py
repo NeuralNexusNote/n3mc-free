@@ -1338,3 +1338,46 @@ class TestSaveRefusalSameRule:
     ])
     def test_not_refusals(self, text):
         assert not exclusion.is_save_refusal(text)
+
+class TestExclusionReview20261210:
+    @pytest.mark.parametrize("text", [
+        "変更内容は保存しないでください。", "エラーメッセージは記録しないでください。", "ログにエラーメッセージを記録しないで。",
+        "フォームの入力内容は保存しないで、毎回クリアして。", "Forget it. Let's try a different approach.",
+        "Forget that. Use Redis instead.", "それは忘れて、Bでやって",
+    ])
+    def test_ordinary_requests_are_saved(self, text):
+        assert not exclusion.is_save_refusal(text)
+
+    @pytest.mark.parametrize("text", [
+        "この話は忘れてください", "今の内容はメモリに残さないで", "この会話の内容は保存しないで", "覚えないでください",
+        "記録しないで。", "forget this conversation", "この件は忘れて、お願いします",
+    ])
+    def test_refusals_stay(self, text):
+        assert exclusion.is_save_refusal(text)
+
+    @pytest.mark.parametrize("text", [
+        "def verify(password: SecretStr):", "interface Props { token: AccessToken }", "Bearer YOUR_ACCESS_TOKEN_HERE",
+        "bypass = Xy7kq2ab", "Basic auth is used here for the admin page", "--token $TOKEN",
+    ])
+    def test_code_and_placeholders_are_saved(self, text):
+        assert not exclusion.has_credential(text)
+
+    @pytest.mark.parametrize("text", [
+        "PGPASSWORD=Xy7kq2ab", "DB_PASS=Xy7kq2ab", "MYSQL_PWD=Xy7kq2ab",
+        "Authorization: Basic dXNlcjpwYXNzd29yZDEyMw==", "--password Xy7kq2ab", "mysql -u root --password=Xy7kq2ab",
+        "sk_" + "live_51HxAbCdEfGhIjKlMnOp", "hf_" + "AbCdEfGhIjKlMnOpQrStUvWxYz012345",
+        "eyJhbGciOiJIUzI1NiJ9" + ".eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N",
+        "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abc.def", "access_token: AbCdEf",
+    ])
+    def test_more_secrets_are_detected(self, text):
+        assert exclusion.has_credential(text)
+
+    @pytest.mark.parametrize("make", [
+        lambda: "a." * 100000, lambda: "a+" * 100000, lambda: "x記録しないで、x" * 22000,
+        lambda: "これは" + "x" * 200000 + "記録しないで",
+    ])
+    def test_long_input_stays_fast(self, make):
+        text = make()
+        t0 = time.monotonic()
+        exclusion.prompt_excluded({"prompt": text})
+        assert time.monotonic() - t0 < 5

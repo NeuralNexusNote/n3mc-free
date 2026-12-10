@@ -268,7 +268,7 @@ class TestExclusion:
         self.run_hook(monkeypatch, {"session_id": "s", "prompt": "first"})
         _, out = self.run_hook(monkeypatch, {"session_id": "s", "prompt": "second",
                                              "last_assistant_message": "here: ghp_" + "a1" * 15})
-        assert self.records() == ["[user] first", "[user] second"] and "excluded from memory" in out
+        assert self.records() == ["[user] first", "[user] second"] and "previous reply was not saved" in out
 
     def test_reply_with_a_credential_is_not_saved(self, monkeypatch, fake_embeddings):
         self.run_hook(monkeypatch, {"session_id": "s", "prompt": "hello"})
