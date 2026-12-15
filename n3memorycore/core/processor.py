@@ -265,6 +265,23 @@ def _hard_windows(s, max_chars, overlap):
     return wins
 
 
+def _is_ascii_word_char(ch):
+    return ch.isascii() and (ch.isalnum() or ch == "_")
+
+
+def _overlap_tail(cur, n):
+    """The last ``n`` characters of ``cur``; when that cut falls inside an ASCII word, the tail starts after
+    its first whitespace instead (spec 5.1 "the overlap starts at a word"). A tail without whitespace is kept."""
+    if n <= 0:
+        return ""
+    tail = cur[-n:]
+    if len(cur) > n and _is_ascii_word_char(cur[-n - 1]) and _is_ascii_word_char(tail[0]):
+        for i, ch in enumerate(tail):
+            if ch.isspace():
+                return tail[i:].lstrip()
+    return tail
+
+
 def chunk_text(text, max_chars=400, overlap=40):
     """Split into chunks of at most max_chars (paragraph, then sentence, then hard window), with overlap."""
     if text is None or not text.strip():
@@ -299,8 +316,8 @@ def chunk_text(text, max_chars=400, overlap=40):
         if cont:
             cur = piece
         else:
-            tail_len = min(overlap, max_chars - len(sep) - len(piece))
-            cur = (chunks[-1][-tail_len:] + sep + piece) if tail_len > 0 else piece
+            tail = _overlap_tail(chunks[-1], min(overlap, max_chars - len(sep) - len(piece)))
+            cur = (tail + sep + piece) if tail else piece
     if cur is not None:
         chunks.append(cur)
     return chunks

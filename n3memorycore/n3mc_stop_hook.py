@@ -30,18 +30,14 @@ import sys  # noqa: E402
 from datetime import datetime, timezone  # noqa: E402
 
 from . import exclusion  # noqa: E402
-from .paths import AUDIT_LOG, python_cmd  # noqa: E402
+from .paths import AUDIT_LOG, append_audit_line, python_cmd  # noqa: E402
 
 HOOK_NAME = "Stop"
 
 
 def _write_audit(record):
     try:
-        folder = _os.path.dirname(AUDIT_LOG)
-        if folder:
-            _os.makedirs(folder, exist_ok=True)
-        with open(AUDIT_LOG, "a", encoding="utf-8") as f:
-            f.write(json.dumps(record, ensure_ascii=True) + "\n")
+        append_audit_line(AUDIT_LOG, json.dumps(record, ensure_ascii=True))
     except Exception as e:  # noqa: BLE001
         print(f"N3MC: audit.log could not be written ({type(e).__name__}: {e})", file=sys.stderr)
 

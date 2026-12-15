@@ -4,6 +4,25 @@ All notable changes to N3MemoryCore Free are documented here.
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- **The rules file says what is not saved**: the template (`<!-- n3mc-behavior
+  v4 -->`) gains a "What Is Not Saved" section: code blocks become `[code
+  omitted]`, only the last message of each Claude turn is saved (not the tool
+  calls or their output), and refused turns and messages with credentials are
+  not saved. An unedited v3 file is backed up and replaced.
+- **`python3 -m` works too**: `--init` also allows the memory commands in the
+  `python3 -m` form, and the rules file tells Claude to use it on a PC without
+  a `python` command (common on Linux).
+- **Only you can read `audit.log` (Linux)**: the log, which holds the raw text
+  of every message, is created with mode 0600 and its folders are kept at
+  0700; a log and folders an earlier version made are tightened on the next
+  write.
+- **Chunks of English text start at a word**: the 40-character overlap between
+  chunks no longer begins in the middle of a word, so no word fragment goes
+  into the keyword index.
+
 ## [1.9.5] - 2026-12-10
 
 ### Added

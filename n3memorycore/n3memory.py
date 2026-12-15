@@ -38,7 +38,7 @@ import uuid  # noqa: E402
 
 from . import exclusion  # noqa: E402
 from .paths import (  # noqa: E402
-    HOME_DIR, MEMORY_DIR, DB_PATH, PID_FILE, AUDIT_LOG, CONFIG_FILE, NOTICES_FILE,
+    HOME_DIR, MEMORY_DIR, DB_PATH, PID_FILE, AUDIT_LOG, CONFIG_FILE, NOTICES_FILE, append_audit_line,
     claude_paths, SERVER_LOG, SERVER_START_FAILED, TURN_ID_FILE, python_cmd, CONTEXT_FILE,
 )
 from .core.database import (  # noqa: E402
@@ -103,9 +103,7 @@ _UNIT_KEYS = {"min_score", "vector_min_cos", "relative_min_score_ratio", "versio
 def _audit(record):
     """Append one JSONL record to audit.log. Never raises."""
     try:
-        os.makedirs(os.path.dirname(AUDIT_LOG), exist_ok=True)
-        with open(AUDIT_LOG, "a", encoding="utf-8") as f:
-            f.write(json.dumps(record, ensure_ascii=True) + "\n")
+        append_audit_line(AUDIT_LOG, json.dumps(record, ensure_ascii=True))
     except Exception as e:  # noqa: BLE001
         print(f"N3MC: audit.log could not be written ({type(e).__name__}: {e})", file=sys.stderr)
 
@@ -1951,10 +1949,10 @@ def cmd_save_claude_turn():
 
 # ---------------------------------------------------------------- --stop: rules file, memory_context.md clean-up
 
-_BEHAVIOR_MD_MARK = "<!-- n3mc-behavior v3 -->"
-_KNOWN_BEHAVIOR_MD_HASHES = {"ade0a59b94f59f9a", "34ed39efe5a3833d", "5af3c015c06c62c1"}
+_BEHAVIOR_MD_MARK = "<!-- n3mc-behavior v4 -->"
+_KNOWN_BEHAVIOR_MD_HASHES = {"ade0a59b94f59f9a", "34ed39efe5a3833d", "5af3c015c06c62c1", "297e6ef476f90e92"}
 
-_BEHAVIOR_MD_CONTENT = """<!-- n3mc-behavior v3 -->
+_BEHAVIOR_MD_CONTENT = """<!-- n3mc-behavior v4 -->
 # N3MemoryCore Behavioral Guidelines
 
 These guidelines apply to every Claude Code session in this project. They are
@@ -1962,9 +1960,17 @@ loaded automatically from `.claude/rules/` at session start.
 
 ## Fully Automatic Saving
 All conversations are saved by hooks (UserPromptSubmit + Stop). Do NOT call
-`--buffer` manually. Every non-empty user message and Claude response is
-recorded character-for-character; there is no length filter and no skip-pattern
-filter. Make NO acknowledgement when a save succeeds — silence is correct.
+`--buffer` manually. Every non-empty user message is recorded, and of each
+Claude response the last message; there is no length filter. Make NO
+acknowledgement when a save succeeds — silence is correct.
+
+## What Is Not Saved
+A record is not a full copy of the session. Fenced code blocks are saved as
+`[code omitted]`. Of each Claude turn only the last message is saved: earlier
+messages, tool calls and their output (command output, file contents) are not.
+A turn the user asks not to save and a message that holds a credential are not
+saved. When you need code or output that a record mentions, read the file or
+run the command again.
 
 ## Recalled Memory Context
 Every turn, the UserPromptSubmit hook adds a `# Recalled Memory Context` block
@@ -1988,7 +1994,10 @@ reliably include the Python `Scripts/` directory where the `n3mc` entry-point
 lives, so `n3mc --search ...` works in interactive shells but fails in
 production with `command not found`. `python -m` resolves through the Python
 interpreter (which is on `PATH`) and is portable across venvs and platforms.
-Both invocation forms are auto-allowed via `permissions.allow`.
+Where `python` is not a command (common on Linux and macOS), run the same
+command as `python3 -m n3memorycore.n3memory ...`, also when a line shown to
+you says `python -m`. All three invocation forms are auto-allowed via
+`permissions.allow`.
 
 ## Cut Exchanges
 A Q-A exchange may end with a line like
@@ -2160,6 +2169,13 @@ PERMISSION_RULES = [
     "Bash(python -m n3memorycore.n3memory --stop*)",
     "Bash(python -m n3memorycore.n3memory --show-turn *)",
     "Bash(python -m n3memorycore.n3memory --recall-thread *)",
+    "Bash(python3 -m n3memorycore.n3memory --search *)",
+    "Bash(python3 -m n3memorycore.n3memory --buffer *)",
+    "Bash(python3 -m n3memorycore.n3memory --list*)",
+    "Bash(python3 -m n3memorycore.n3memory --repair*)",
+    "Bash(python3 -m n3memorycore.n3memory --stop*)",
+    "Bash(python3 -m n3memorycore.n3memory --show-turn *)",
+    "Bash(python3 -m n3memorycore.n3memory --recall-thread *)",
     "Bash(n3mc --search *)",
     "Bash(n3mc --buffer *)",
     "Bash(n3mc --list*)",
