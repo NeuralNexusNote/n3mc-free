@@ -2212,15 +2212,6 @@ How many points out of 10 does N3MemoryCore score as a memory system and RAG?
 Please generate a scorecard with separate scores for the memory system and RAG.
 ```
 
-When ① is done, paste ② in the same session.
-
-②
-```
-In N3MemoryCore, reduce the cases where, when the fact asked about is not stored, records that are only related are presented as the basis for the answer.
-Change the code only: do not add or download any new model (such as a reranker) or package. CPU only. Keep the existing CLI and hooks compatible, and keep the rate at which the right record is in the top 3.
-If the code alone cannot reduce them, change nothing and say so. Show the number of wrongly presented answers, the top-3 results and the search time before and after the change.
-```
-
 Opus will actually execute commands and generate a scorecard with two axes: **Memory System** (save, persistence, deduplication) and **RAG** (search accuracy, ranking, noise resilience).
 
 > **Note**: The memory system side should score well. The RAG side keeps improving, but the following are not yet implemented. **Whatever the RAG score, ask for improvements:**
