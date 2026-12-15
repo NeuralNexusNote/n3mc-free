@@ -26,6 +26,39 @@ TURN_ID_FILE = os.path.join(MEMORY_DIR, "turn_id.txt")
 CONTEXT_FILE = os.path.join(MEMORY_DIR, "memory_context.md")
 
 
+def strip_group_other(path):
+    """POSIX: take the group and other bits off ``path`` (an earlier version may have made it 0664 / 0775).
+    A failing chmod is ignored."""
+    if os.name == "nt":
+        return
+    try:
+        mode = os.stat(path).st_mode & 0o777
+        if mode & 0o077:
+            os.chmod(path, mode & 0o700)
+    except OSError:
+        pass
+
+
+def _private_dir(path):
+    if path:
+        os.makedirs(path, mode=0o700, exist_ok=True)
+        strip_group_other(path)
+
+
+def append_audit_line(path, line):
+    """Append one line to audit.log, which only the user can read (spec 5.1, 4): the log is created 0600,
+    its folder and the data folder are kept 0700, and audit.log / audit.log.1 lose group and other bits."""
+    folder = os.path.dirname(path)
+    if os.path.basename(folder) == ".memory":   # the data folder above .memory holds the database too
+        _private_dir(os.path.dirname(folder))
+    _private_dir(folder)
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+    strip_group_other(path)
+    strip_group_other(path + ".1")
+
+
 def claude_paths(project=None):
     """Project-specific Claude Code paths, resolved from the project folder (default: the cwd)."""
     base = Path(project) if project else Path(os.getcwd())

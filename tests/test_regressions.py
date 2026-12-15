@@ -276,9 +276,9 @@ class TestBehaviorMd:
 
     def test_same_mark_untouched(self, tmp_path, monkeypatch):
         f = self._proj(tmp_path, monkeypatch)
-        f.write_text("<!-- n3mc-behavior v3 -->\nmine\n", encoding="utf-8")
+        f.write_text("<!-- n3mc-behavior v4 -->\nmine\n", encoding="utf-8")
         n3memory.cmd_stop()
-        assert f.read_text(encoding="utf-8") == "<!-- n3mc-behavior v3 -->\nmine\n"
+        assert f.read_text(encoding="utf-8") == "<!-- n3mc-behavior v4 -->\nmine\n"
 
     def test_old_template_replaced_with_backup(self, tmp_path, monkeypatch):
         f = self._proj(tmp_path, monkeypatch)
@@ -289,7 +289,7 @@ class TestBehaviorMd:
         monkeypatch.setattr(n3memory, "_KNOWN_BEHAVIOR_MD_HASHES", {h})
         n3memory.cmd_stop()
         text = f.read_text(encoding="utf-8")
-        assert text.splitlines()[0] == "<!-- n3mc-behavior v3 -->" and "## Weak Matches" in text
+        assert text.splitlines()[0] == "<!-- n3mc-behavior v4 -->" and "## Weak Matches" in text
         assert list(f.parent.glob("n3mc-behavior.md.bak-n3mc-*"))
 
     def test_hand_edited_not_replaced_and_noticed_per_file(self, tmp_path, monkeypatch):
@@ -306,7 +306,7 @@ class TestBehaviorMd:
         monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(proj2))
         n3memory.cmd_stop()
         assert len([k for k in n3memory._read_notices() if k.startswith("behavior_md_edited:")]) == 2
-        f.write_text("<!-- n3mc-behavior v3 -->\n", encoding="utf-8")
+        f.write_text("<!-- n3mc-behavior v4 -->\n", encoding="utf-8")
         monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(f.parent.parent.parent))
         n3memory.cmd_stop()
         assert len([k for k in n3memory._read_notices() if k.startswith("behavior_md_edited:")]) == 1
