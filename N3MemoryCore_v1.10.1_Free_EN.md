@@ -47,6 +47,8 @@ There are two ways to set it up. Method A, generating the code from this specifi
 
 **Method A: Generate from the spec (primary, recommended)**
 
+> **Generate from this spec only (spec first)**: When generating anew from this specification, on Windows and Ubuntu alike, build the code and tests from the attached specification (the copy placed in the folder) and nothing else. Do not download, open, consult or copy any existing implementation of this product or its variants — including GitHub repositories, tags and releases, published packages, and copies in other local folders — not even to compare with or verify the spec. If the spec is missing something or contradicts itself, tell the user instead of filling the gap from an existing implementation. Downloading the dependencies and the embedding model is not covered by this restriction. "Method B" below is a separate way to install that does not generate from this spec; use it only when the user chooses it.
+
 1. **Make a folder**: in File Explorer, create one empty folder (for example `C:\Users\<you>\n3mc-free`). The code is generated in this folder and stays in use after setup; do not delete or move it later.
 2. **Put the specification in it**: copy the downloaded specification `N3MemoryCore_v1.10.1_Free_EN.md` into that folder (put nothing else in it).
 3. **Open Claude Code in that folder**: in the Claude desktop app, open the **Code** tab at the top of the sidebar and start a new session with **+ New**. In the row under the prompt box, choose **Local** as the environment, then click the folder control beside it, choose **Open folder…** and pick the folder from step 1. (In a terminal, change to that folder and run `claude`.)
@@ -340,7 +342,7 @@ Examples a user might configure:
 | Japanese-specialised | `cl-nagoya/sup-simcse-ja-base` | 768 |
 | English, smaller / faster | `intfloat/e5-small-v2` | 384 |
 
-**⚠️ Vector dimension constraint**: `memories_vec` is created with a fixed `float[768]` dimension. Switching to a model with a different vector size requires dropping and recreating the vec table (and re-embedding every record). The reference implementation only supports same-dimension switches without manual intervention.
+**⚠️ Vector dimension constraint**: `memories_vec` is created with a fixed `float[768]` dimension. Switching to a model with a different vector size requires dropping and recreating the vec table (and re-embedding every record). This design only supports same-dimension switches without manual intervention.
 
 **Upgrade procedure (same-dimension model swap)**:
 1. Edit `~/.n3mc/config.json` → set `embed_model` to the new model name.
@@ -348,7 +350,7 @@ Examples a user might configure:
 3. The next `/repair` detects the model mismatch (`meta.embed_model`, §3.5 "Index metadata") and shows the notice `embed_model_mismatch`. The stored vectors are still from the OLD model, so search quality is degraded until they are re-made.
 4. Run `n3mc --reembed`: it re-embeds every record with the new model (resumable; §3.5). Deleting a marker and running `n3mc --repair` does **not** re-make vectors: `--repair` only adds missing ones.
 
-**⚠️ Different-dimension model swap**: NOT supported by the reference implementation without manual SQL. Drop the `memories_vec` table, recreate it with the new dimension, delete the `embed_model`, `embed_dim` and `embed_model_at` rows of `meta`, then run `n3mc --reembed`. (`--reembed` on its own refuses a model whose dimension differs from the table's.)
+**⚠️ Different-dimension model swap**: NOT supported without manual SQL. Drop the `memories_vec` table, recreate it with the new dimension, delete the `embed_model`, `embed_dim` and `embed_model_at` rows of `meta`, then run `n3mc --reembed`. (`--reembed` on its own refuses a model whose dimension differs from the table's.)
 
 ### Inter-module Imports
 Use proper package-relative imports (no `sys.path` hacks). Inside the package:
@@ -591,7 +593,7 @@ Complete `config.json` schema (auto-initialize any missing fields with the defau
 - `dedup_threshold` and `context_char_limit` from v1.3.x are **removed**. If they remain in an existing `config.json`, they are ignored (no need to delete them).
 - Write values without quotes (`"vector_min_cos": 0.83`). Values of the wrong type or outside the allowed range are ignored (§3.5 "Allowed values").
 - Editing `config.json` changes `code_version`, so the next command automatically restarts the server and the new values take effect.
-- Internal processing parameters such as KNN fetch count (K value) and `--repair` batch size are left to the implementer's discretion. The K value must stay within sqlite-vec's limit of 4,096 for every allowed `search_result_limit` (the reference code uses `3 × search_result_limit`; §3.5 "Allowed values").
+- Internal processing parameters such as KNN fetch count (K value) and `--repair` batch size are left to the implementer's discretion. The K value must stay within sqlite-vec's limit of 4,096 for every allowed `search_result_limit` (the default is `3 × search_result_limit`; §3.5 "Allowed values").
 
 > **Multi-account usage on a single PC**: When running multiple Claude Code accounts on one machine and connecting them to the same N3MC server (same `server_port` and DB path), each account's `config.json` is auto-generated independently, resulting in different `owner_id` / `local_id` values. In the Free edition this does not affect ranking, but after upgrading to Pro, memories from other accounts will have `B_local=0.8` decay applied. To treat all accounts' memories equally, copy the first account's `config.json` to the other accounts so that `owner_id` / `local_id` are unified.
 
@@ -969,7 +971,7 @@ Users edit `config.json` by hand (e.g. to tune `vector_min_cos`), so assume it m
 
 - "Integer" means a JSON integer (`2000`). A float such as `2000.0` is **not** accepted, even when its value is whole: these keys are used as slice bounds and counts (`user_text[:search_query_max_chars]`): accepting `2000.0` would make every `--hook-submit` fail with `TypeError` before searching, and the user message would never reach the DB (it would only be in `audit.log`). A negative `server_port` or `half_life_days: 0` must not pass the check either.
 - Out-of-range values are treated exactly like wrongly typed ones: that key alone uses its default and the `config_type` notice names it.
-- **Why `search_result_limit` stops at 1365**: the reference code's vector search asks sqlite-vec for `k = 3 × search_result_limit` neighbours, and sqlite-vec refuses a `k` above 4,096. With 1366 or more, every vector search would return nothing (sqlite-vec: "k value in knn query too large"; only a log warning) and the search would go on with keyword hits only. 3 × 1365 = 4,095 is the largest value that works.
+- **Why `search_result_limit` stops at 1365**: the vector search asks sqlite-vec for `k = 3 × search_result_limit` neighbours, and sqlite-vec refuses a `k` above 4,096. With 1366 or more, every vector search would return nothing (sqlite-vec: "k value in knn query too large"; only a log warning) and the search would go on with keyword hits only. 3 × 1365 = 4,095 is the largest value that works.
 
 **Writing `config.json`**:
 
