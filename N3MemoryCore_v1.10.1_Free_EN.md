@@ -48,6 +48,8 @@ There are two ways to set it up. Method A, generating the code from this specifi
 **Method A: Generate from the spec (primary, recommended)**
 
 > **Generate from this spec only (spec first)**: When generating anew from this specification, on Windows and Ubuntu alike, build the code and tests from the attached specification (the copy placed in the folder) and nothing else. Do not download, open, consult or copy any existing implementation of this product or its variants — including GitHub repositories, tags and releases, published packages, and copies in other local folders — not even to compare with or verify the spec. If the spec is missing something or contradicts itself, tell the user instead of filling the gap from an existing implementation. Downloading the dependencies and the embedding model is not covered by this restriction. "Method B" below is a separate way to install that does not generate from this spec; use it only when the user chooses it.
+>
+> **When the spec version goes up, use your existing code**: When updating code you have already generated to a newer version of this specification, start from the existing code in your working folder and modify it to match the new specification. The "this spec only" rule above applies to new generation. The new specification defines the behaviour; where the existing code differs from it, follow the specification.
 
 1. **Make a folder**: in File Explorer, create one empty folder (for example `C:\Users\<you>\n3mc-free`). The code is generated in this folder and stays in use after setup; do not delete or move it later.
 2. **Put the specification in it**: copy the downloaded specification `N3MemoryCore_v1.10.1_Free_EN.md` into that folder (put nothing else in it).
