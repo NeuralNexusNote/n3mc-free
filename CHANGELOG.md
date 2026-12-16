@@ -4,6 +4,13 @@ All notable changes to N3MemoryCore Free are documented here.
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.10.2] - 2026-12-16
+
+### Changed
+- **Specification only**: a new generation is made from the specification
+  alone, without fetching or consulting any existing implementation; code you
+  have already generated is updated from your existing code. The code is the same as 1.10.1.
+
 ## [1.10.1] - 2026-12-16
 
 ### Changed
