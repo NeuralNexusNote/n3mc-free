@@ -54,7 +54,11 @@ There are two ways to set it up. Method A, generating the code from this specifi
 1. **Make a folder**: in File Explorer, create one empty folder (for example `C:\Users\<you>\n3mc-free`). The code is generated in this folder and stays in use after setup; do not delete or move it later.
 2. **Put the specification in it**: copy the downloaded specification `N3MemoryCore_v1.10.3_Free_EN.md` into that folder (put nothing else in it).
 3. **Open Claude Code in that folder**: in the Claude desktop app, open the **Code** tab at the top of the sidebar and start a new session with **+ New**. In the row under the prompt box, choose **Local** as the environment, then click the folder control beside it, choose **Open folder…** and pick the folder from step 1. (In a terminal, change to that folder and run `claude`.)
-4. **Ask**: in the prompt box, send "Please implement N3MemoryCore according to the specification `N3MemoryCore_v1.10.3_Free_EN.md`."
+4. **Ask**: So that Claude Code does not stop partway, send this text in the prompt box as it is.
+
+   ```text
+   Implement N3MemoryCore according to the specification `N3MemoryCore_v1.10.3_Free_EN.md`. The installation folder is this folder. Carry out the prerequisite checks, the code generation, the installation from this folder, the autonomous evaluation of §6, the registration and check of the hooks, and the automated tests of §7, without stopping partway and without asking me to confirm. When you ask me to allow an action, continue from where you were after I allow it. When everything is done, show the results in the Evidence Report, and at the very end of your final answer tell me how to restart Claude Code. After I restart it and send "I restarted" in this session, check that memory works, run yourself the checks that can only be done after the restart, and tell me the results and what to do next.
+   ```
    - Code implementation, hook registration, and configuration file updates are all done automatically by Claude Code. The only step for you is to confirm the install folder at the start (see "Install folder check" below).
    - **💡 Sonnet is recommended for code generation.** It offers a good balance of speed, cost, and implementation quality.
 
@@ -2166,7 +2170,7 @@ pip install torch --index-url https://download.pytorch.org/whl/cu121
 Set the model to **Sonnet** and paste the following:
 
 ```
-Please implement N3MemoryCore according to this specification.
+Implement N3MemoryCore according to this specification. The installation folder is this folder. Carry out the prerequisite checks, the code generation, the installation from this folder, the autonomous evaluation of §6, the registration and check of the hooks, and the automated tests of §7, without stopping partway and without asking me to confirm. When you ask me to allow an action, continue from where you were after I allow it. When everything is done, show the results in the Evidence Report, and at the very end of your final answer tell me how to restart Claude Code. After I restart it and send "I restarted" in this session, check that memory works, run yourself the checks that can only be done after the restart, and tell me the results and what to do next.
 ```
 
 Sonnet will automatically handle code generation, hook setup, and server startup. Once complete, proceed to Phase 2 ("done" ≠ "spec-compliant", so do not stop here).
