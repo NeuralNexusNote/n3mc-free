@@ -61,6 +61,8 @@ There are two ways to set it up. Method A, generating the code from this specifi
    ```
    - Code implementation, hook registration, and configuration file updates are all done automatically by Claude Code. The only step for you is to confirm the install folder at the start (see "Install folder check" below).
    - **💡 Sonnet is recommended for code generation.** It offers a good balance of speed, cost, and implementation quality.
+5. In the same session Claude Code then runs, in that folder, the three install commands: `pip install -e .` (without it the `n3mc` command does not exist), `n3mc --init` (§4 ①), and the Evidence Report of §6.
+6. Restart Claude Code (closing the window may not be enough: quit Claude from its icon under the "^" at the right end of the taskbar, or sign out of Windows once). After reopening it, open the same session and send "I restarted".
 
 > **📖 After implementation (Method A only)**: Be sure to review **"Appendix: Recommended Development Workflow"** at the end of this document. It contains debugging and quality review steps (operated by you, the human).
 
@@ -95,7 +97,7 @@ To restore:
 
 ### Upgrading to Pro
 
-Load the Pro specification (distributed separately; use its latest version) into Claude Code and ask: "Please implement N3MemoryCore according to this specification." Your existing DB will be carried over as-is.
+Ask Claude Code to implement it with the request in step 4 of "Setup" in the Pro specification (distributed separately; use its latest version). Your existing DB will be carried over as-is.
 
 ---
 
