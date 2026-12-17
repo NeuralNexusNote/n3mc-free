@@ -2162,7 +2162,7 @@ pip install torch --index-url https://download.pytorch.org/whl/cu121
 | Phase | What you do | Model to use |
 |---|---|---|
 | 1. Implementation | Paste the prompt to request implementation | **Sonnet** (fast) |
-| 2. Debugging | Paste 3 prompts **one at a time** for verification | **Sonnet** |
+| 2. Debugging | Paste 4 prompts **one at a time** for verification | **Sonnet** |
 | 3. Quality review | **Start a new session**, then paste the prompt for evaluation & improvement | **Opus** (deep reasoning) |
 
 ---
@@ -2181,7 +2181,7 @@ Sonnet will automatically handle code generation, hook setup, and server startup
 
 ### Phase 2: Debugging (Sonnet)
 
-Continue with **Sonnet** and paste the following 3 prompts **one at a time, in order**.
+Continue with **Sonnet** and paste the following 4 prompts **one at a time, in order**.
 
 **① Data Flow Trace** (check for data loss along the pipeline)
 ```
@@ -2206,7 +2206,18 @@ Please run the commands yourself to verify whether the results of saving with --
 Please make any necessary corrections.
 ```
 
-Once all 3 are done, proceed to Phase 3.
+**④ Failure and Recovery Test** (check whether faults cause memory loss)
+```
+About N3MemoryCore:
+Use a dedicated temporary data folder (with its own SQLite database) and a free loopback port, and actually cause the faults described in §3.5 "Resilience & Error Handling" of the specification. Leave the everyday data folder, database and hook settings alone. Save one baseline record, then try 1–3 below. For each test, check the exit status, stdout and stderr, the notices, and what was saved in the database.
+1. Server shutdown: stop only the test server. The hook saves and --buffer must keep the records without the server, as the specification says. Then --search must start the server again and find the records saved while it was stopped.
+2. Database write failure: hold BEGIN IMMEDIATE on a separate connection to the test database and try --buffer and the hook saves. The exit statuses and notices must be those the specification gives, the existing record must remain, and the failed inputs must not be in the database. Release the lock and send the same inputs again: each text must be saved exactly once, and the notice must clear.
+3. Invalid input: pass malformed JSON to the hooks and input containing invalid UTF-8 to --buffer. Each must end as the specification says, with the database unchanged. Correct the input and send it again: it must be saved.
+Also try the other faults described in §3.5 that you can cause without touching the everyday environment.
+Make any necessary corrections, then run the fixed faults and the retries after recovery again. Finally, stop the test server and append the results to the Evidence Report.
+```
+
+Once all 4 are done, proceed to Phase 3.
 
 ---
 

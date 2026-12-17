@@ -15,6 +15,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Specification (EN / JP): the setup request in the Setup section and the Phase 1 request of "Appendix: Recommended Development Workflow" are now the same full paragraph as in the README.
 - README and specification (EN / JP): the setup steps of Method A now end with the install commands and the restart, and say to send "I restarted" in the same session afterwards, as in Pro.
 - Specification (EN / JP): the note on moving to Pro now points to the request in step 4 of "Setup" in the Pro specification instead of quoting a one-line request.
+- Specification (EN / JP), appendix "Recommended Development Workflow": Phase 2 gains prompt ④, a failure and recovery test. It causes the faults of §3.5 on a temporary data folder without touching the everyday environment, checks that no memory is lost, and checks the retry after recovery. No change to the code.
 
 ## [1.10.2] - 2026-12-16
 
