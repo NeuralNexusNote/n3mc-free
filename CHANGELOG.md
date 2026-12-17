@@ -9,6 +9,10 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 - **A later counter-question no longer hides a stored answer.** When the same question was asked again and only got a counter-question ("Which one do you mean?"), the search now keeps the earlier exchange that holds the answer as the row of that question, so its Q-A exchange with the answer is injected again. A question identical to the search whose exchanges have no answer is no longer offered as a basis for an answer (it can still be a weak match). Stored records do not change.
 
+### Docs
+- README (EN / JP): the request to send for setup is now a full paragraph instead of one line. It asks Claude Code to carry on without stopping from the prerequisite checks, the code generation and the installation through the evaluation of §6, the hook registration and the tests of §7 to the Evidence Report, to continue after you allow an action, to end its final answer with the restart request, and to run the checks that need a restart after you send "I restarted". No change to the code.
+- README (EN / JP): the note after the request no longer says that Claude Code always asks once to confirm the folder; it says what to answer if it does.
+
 ## [1.10.2] - 2026-12-16
 
 ### Changed
