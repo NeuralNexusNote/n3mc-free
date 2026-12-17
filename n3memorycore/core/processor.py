@@ -25,6 +25,7 @@ from .database import (
     _FTS_PUNCT_RE,
     _FTS_CTRL_RE,
     _CJK_CHAR_RE,
+    _time_clause,
 )
 
 DEFAULT_EMBED_MODEL = "intfloat/multilingual-e5-base"
@@ -614,7 +615,88 @@ def _rerank_by_reply(conn, results, qvec, cfg):
 _RANK_FIELDS = ("score", "filter_score", "cos_sim", "keyword_relevance", "_version_group")
 
 
-def _collapse_identical_content(results):
+# Answered exchanges. A reply is cut into parts at runs of 。!！?？, at line breaks and at an ASCII "."
+# followed by white space ("1.5" stays whole); a part ends with a question when its last character, after
+# trailing white space, closing brackets and quotes, is ? or ？ ("!?" and "?!" count as questions).
+_ROLE_PREFIX_RE = re.compile(r"^\[[^\]]*\]\s*")
+_PART_SPLIT_RE = re.compile(r"(?<=[。!！?？])(?![。!！?？)）」』】〕\]}\"'”’》〉])|\n|(?<=\.)\s")
+_PART_TRAIL = " \t\r\n\u3000)）」』】〕]}\"'”’》〉"
+
+
+def _strip_role(content):
+    return _ROLE_PREFIX_RE.sub("", content or "", count=1).strip()
+
+
+def _ends_with_question(part):
+    s = part.rstrip(_PART_TRAIL)
+    if not s:
+        return False
+    if s[-1] in "?？":
+        return True
+    return s[-1] in "!！" and len(s) >= 2 and s[-2] in "?？"
+
+
+def _is_question_row(content):
+    return (content or "").startswith("[user") and _ends_with_question(_strip_role(content))
+
+
+def reply_tier(reply):
+    """1: a reply whose end is not a question. 2: it ends with a question, but an earlier part does not.
+    3: no reply, or every part of it ends with a question (a pure counter-question)."""
+    parts = [p.strip() for p in _PART_SPLIT_RE.split(reply or "") if p and p.strip()]
+    if not parts:
+        return 3
+    if not _ends_with_question(parts[-1]):
+        return 1
+    return 3 if all(_ends_with_question(p) for p in parts) else 2
+
+
+def _reply_tiers(conn, turn_ids, since=None, until=None):
+    """One SQL for the candidates' exchanges, in the search's own period: the [claude rows of each turn in
+    rowid order, prefixes removed and joined."""
+    texts = {t: [] for t in turn_ids}
+    parts, params = _time_clause(since, until)
+    extra = "".join(" AND " + p for p in parts)
+    tids = list(turn_ids)
+    for i in range(0, len(tids), 500):
+        chunk = tids[i:i + 500]
+        q = ",".join("?" * len(chunk))
+        for row in conn.execute(f"SELECT m.turn_id, m.content FROM memories m WHERE m.turn_id IN ({q}) "
+                                f"AND m.content LIKE '[claude%'{extra} ORDER BY m.rowid", chunk + params):
+            texts[row[0]].append(_strip_role(row[1]))
+    return {t: reply_tier("\n".join(v)) for t, v in texts.items()}
+
+
+def _answered_choice(conn, results, query, since, until):
+    """Returns ({question content: id of the representative row}, kept rows, moved rows). Rule 1: rows of the
+    same question (a [user row ending with a question) are represented by the newest exchange of the lowest
+    tier. Rule 2: a question identical to the search query whose exchanges are all of tier 3 is no basis for
+    an answer: the rows of those exchanges move to the weak candidates."""
+    q = (query or "").strip()
+    groups = {}
+    for r in results:
+        if r.get("turn_id") and _is_question_row(r["content"]):
+            groups.setdefault(r["content"], []).append(r)
+    asked = {c for c in groups if _strip_role(c) == q}
+    todo = {c: rows for c, rows in groups.items() if len(rows) >= 2 or c in asked}
+    if not todo:
+        return {}, results, []
+    tiers = _reply_tiers(conn, {r["turn_id"] for rows in todo.values() for r in rows}, since, until)
+    rep, drop = {}, set()
+    for c, rows in todo.items():
+        best = min(tiers.get(r["turn_id"], 3) for r in rows)
+        if c in asked:
+            drop.update(r["turn_id"] for r in rows if tiers.get(r["turn_id"], 3) == 3)
+            if best == 3:
+                continue
+        rep[c] = max((r for r in rows if tiers.get(r["turn_id"], 3) == best),
+                     key=lambda r: (r["timestamp"], r["id"]))["id"]
+    return (rep, [r for r in results if r.get("turn_id") not in drop],
+            [r for r in results if r.get("turn_id") in drop])
+
+
+def _collapse_identical_content(results, rep=None):
+    rep = rep or {}
     kept, by_content = [], {}
     for r in results:
         k = by_content.get(r["content"])
@@ -623,7 +705,11 @@ def _collapse_identical_content(results):
             by_content[r["content"]] = row
             kept.append(row)
             continue
-        if (r["timestamp"], r["id"]) > (k["timestamp"], k["id"]):
+        if r["content"] in rep:
+            better = r["id"] == rep[r["content"]]
+        else:
+            better = (r["timestamp"], r["id"]) > (k["timestamp"], k["id"])
+        if better:
             for field, value in r.items():
                 if field not in _RANK_FIELDS:
                     k[field] = value
@@ -859,7 +945,12 @@ def hybrid_search(conn, query, cfg, session_id=None, since=None, until=None):
                 kept.append(r)
         main = kept
 
-    main = _collapse_identical_content(main)
+    # answered exchanges of the same question (read in the search's own period)
+    rep_rows = {}
+    if main:
+        rep_rows, main, moved = _answered_choice(conn, main, query, since, until)
+        pool.extend(moved)
+    main = _collapse_identical_content(main, rep_rows)
     strong_cap = min(limit, int(cfg.get("top_matches_max") or 0) or limit)
     # top_matches_session_max (not in the specification; 0 = none): the rows of the current session are
     # already in Claude's context, so they take at most this many Top matches places and the other

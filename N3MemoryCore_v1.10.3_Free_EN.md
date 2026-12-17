@@ -1,4 +1,4 @@
-# N3MemoryCore (N3MC) v1.10.2 [Immutable Memory]
+# N3MemoryCore (N3MC) v1.10.3 [Immutable Memory]
 > A NeuralNexusNote™ product
 
 > **What is "Immutable Memory"?** Every save is physically committed to disk the instant it occurs — no buffering, no async writes. Even a forced kill of the process immediately after saving leaves the data intact. This is the core design principle of N3MC.
@@ -52,9 +52,9 @@ There are two ways to set it up. Method A, generating the code from this specifi
 > **When the spec version goes up, use your existing code**: When updating code you have already generated to a newer version of this specification, start from the existing code in your working folder and modify it to match the new specification. The "this spec only" rule above applies to new generation. The new specification defines the behaviour; where the existing code differs from it, follow the specification.
 
 1. **Make a folder**: in File Explorer, create one empty folder (for example `C:\Users\<you>\n3mc-free`). The code is generated in this folder and stays in use after setup; do not delete or move it later.
-2. **Put the specification in it**: copy the downloaded specification `N3MemoryCore_v1.10.2_Free_EN.md` into that folder (put nothing else in it).
+2. **Put the specification in it**: copy the downloaded specification `N3MemoryCore_v1.10.3_Free_EN.md` into that folder (put nothing else in it).
 3. **Open Claude Code in that folder**: in the Claude desktop app, open the **Code** tab at the top of the sidebar and start a new session with **+ New**. In the row under the prompt box, choose **Local** as the environment, then click the folder control beside it, choose **Open folder…** and pick the folder from step 1. (In a terminal, change to that folder and run `claude`.)
-4. **Ask**: in the prompt box, send "Please implement N3MemoryCore according to the specification `N3MemoryCore_v1.10.2_Free_EN.md`."
+4. **Ask**: in the prompt box, send "Please implement N3MemoryCore according to the specification `N3MemoryCore_v1.10.3_Free_EN.md`."
    - Code implementation, hook registration, and configuration file updates are all done automatically by Claude Code. The only step for you is to confirm the install folder at the start (see "Install folder check" below).
    - **💡 Sonnet is recommended for code generation.** It offers a good balance of speed, cost, and implementation quality.
 
@@ -156,7 +156,7 @@ n3mc-free/                       # Repository root
 ├── LICENSE / NOTICE / CHANGELOG.md / PHILOSOPHY.md / SECURITY.md
 ├── .gitignore
 ├── .github/                     # issue templates and the PyPI publish workflow
-├── N3MemoryCore_v1.10.2_Free_EN.md / _JP.md   # this specification
+├── N3MemoryCore_v1.10.3_Free_EN.md / _JP.md   # this specification
 ├── n3memorycore/                # ★ The Python package (PEP 8 lowercase)
 │   ├── __init__.py              # exposes __version__
 │   ├── paths.py                 # resolves ~/.n3mc/ (or $N3MC_HOME) at import time
@@ -180,6 +180,7 @@ n3mc-free/                       # Repository root
 │   ├── test_regressions.py      # regression tests (no model needed, §7 Layer 5)
 │   ├── test_search_port.py # search: Japanese FTS grams, bigram index, skipped system inputs, reply re-rank (no model needed, §7 Layer 5)
 │   ├── test_pair_dedupe.py      # no chunk twice, values of a collapsed row (no model needed, §7 Layer 5)
+│   ├── test_short_answer.py     # Layer 5: answered exchanges of the same question (no model needed)
 │   ├── test_chunk_and_hook_paths.py   # chunk length bound, Windows hook paths (no model needed, §7 Layer 5)
 │   └── test_index_meta.py       # meta table, model mismatch notice, --reembed (no model needed, §7 Layer 5)
 └── .claude/                     # Project-scoped Claude Code config (tracked)
@@ -226,7 +227,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "n3memorycore-free"
-version = "1.10.2"
+version = "1.10.3"
 description = "Persistent hybrid-search memory store for Claude Code (Free Edition)"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -1784,6 +1785,9 @@ After computing scores, `hybrid_search` shapes the results in the following orde
    - Limitations: exchanges that share only their opening may be treated as versions. A new version that does not rewrite the whole text (the representative chunk unchanged) is not detected.
 4. **Relative cutoff**: discard results whose **`filter_score`** is below `relative_min_score_ratio` (0.6) × the highest `filter_score`. Rows tagged `_version_group` are not dropped (old versions are kept too). Step 3 moves rows between positions while each position keeps its `score`; `filter_score` moves with the position in the same way.
 5. **Collapsing identical content (`_collapse_identical_content`)**: results with exactly the same content are reduced to a single entry at the highest position. That entry keeps the **ranking values** of its position (`score`, `filter_score`, `cos_sim`, `keyword_relevance`, `_version_group`) and takes **every other value** (`id`, `timestamp`, `turn_id`, `rowid`, `session_id`, `agent_name` and so on) from the **newest record** (newer `timestamp`; on a tie, the larger `id`). Why: moving only some values gives a row whose `id` is the newer record while its `session_id` or `agent_name` is the older one's, so the source in the injected block disagrees with the record looked up by `id`.
+   - **The same question: an exchange that holds an answer represents it**: when the rows collapsed are user messages (rows starting with `[user`) whose text ends with a question mark, the values other than the ranking values are taken from an exchange that holds an answer, not simply from the newest record. A text ends with a question mark when its last character, after trailing white space, closing brackets and closing quotes, is `?` or `？` (`!?` and `?!` count too). The reply of an exchange is its `[claude` rows of the same `turn_id`, in the order of the Q-A exchanges, role prefixes removed, joined with line breaks; it is cut into parts at runs of `。!！?？`, at line breaks and at an ASCII `.` followed by white space (the `.` of `1.5` does not cut). Each exchange gets a tier: **1** — there is a reply and it does not end with a question mark; **2** — it ends with a question mark, but an earlier part does not (an answer followed by a question, such as "120名です。ほかに確認しますか？"); **3** — there is no reply, or every part ends with a question mark (a counter-question, such as "どの件ですか？" or "本館ですか？\n別館ですか？"). The representative is the newest exchange of the lowest tier present; the ranking values stay those of the position. Other rows (requests, replies, notes) are collapsed to the newest record as before. A newer answer to the same question ("46" after "45") still wins, since both are tier 1. Why: when the newer exchange of the same question is only a counter-question, taking the newest record made the older exchange that holds the answer unreachable, and a short answer such as "45" does not reach the top rows on its own.
+   - **A question without an answer is no basis**: when the search query (surrounding white space removed) is the same text as such a question (role prefix and surrounding white space removed), the question's exchanges of tier 3 are not used as a basis for an answer: their rows leave the normal rows (they can still come back as weak matches, step 7), and they are not Q-A exchanges (step 8). A search for the question history ("what did I ask about …?") has a different text and is not affected. Do not fill the freed place with an unrelated exchange. Tier 2 exchanges stay: a counter-question with a preface or a line break cannot be told from an answer followed by a question by the sentence form alone, and this rule uses no word lists.
+   - **Reading the replies**: one query for all the exchanges concerned, only for the candidates' own exchanges, in the same range as the search (its period). They are read only when two or more rows hold the same question or a row holds the query's own question. Keep the `turn_id` of every candidate before collapsing (after it, the older exchange cannot be found). No model and no word lists are used, only the stored rows; a short answer is never dropped for its length or for having few words in common with the query.
 6. **Per-turn_id cap of 2** (see "Top-K Chunk-Duplication Cap" above) and `search_result_limit`.
 7. **Minimum-results fill with weak matches**: when fewer than `min(min_results, search_result_limit)` results remain after step 6, add the shortfall from the candidates that **this search fetched but steps 1, 2 or 4 dropped**:
    - Weak candidates are: vector candidates dropped by `vector_min_cos` in step 1, **with their actual `cos_sim`** (not the `0.0` they get as FTS-only hits), and results dropped by `min_score` (step 2) or the relative cutoff (step 4). A record dropped in step 1 that also hit FTS is one candidate with its actual `cos_sim` and its `keyword_relevance`. Candidates whose `filter_score` is below `1e-6` (no similarity and no keyword signal; the L2 → cos conversion of float32 vectors leaves about `1e-7` for orthogonal vectors, so do not compare with exactly `0`) are never added. The `since` / `until` range applies as for normal results (weak candidates come from the same filtered search).
@@ -1799,7 +1803,7 @@ After computing scores, `hybrid_search` shapes the results in the following orde
 
 ---
 
-## 6. Autonomous Evaluation ([N3MC v1.10.2 Evidence Report])
+## 6. Autonomous Evaluation ([N3MC v1.10.3 Evidence Report])
 After implementation is complete, autonomously resolve the following tests and report a perfect score (⭐⭐⭐⭐⭐).
 
 > **How to run them (to save time)**: when the tests use a temporary data folder:
@@ -1917,6 +1921,7 @@ n3mc-free/
     ├── test_regressions.py  # Layer 5: Regression tests (no model needed)
     ├── test_search_port.py # Layer 5: Japanese FTS grams, bigram index, skipped system inputs, reply re-rank
     ├── test_pair_dedupe.py  # Layer 5: no chunk twice, values of a collapsed row (no model needed)
+    ├── test_short_answer.py # Layer 5: answered exchanges of the same question (no model needed)
     ├── test_chunk_and_hook_paths.py      # Layer 5: chunk length bound, Windows hook paths (no model needed)
     └── test_index_meta.py             # Layer 5: meta table, model mismatch notice, --reembed (no model needed)
 ```
@@ -2017,6 +2022,7 @@ Embeddings are replaced with deterministic fake vectors built from `zlib.crc32` 
 | `TestVectorFilter` | A search with `since` returns in-range records even if they are outside the global KNN top; falls back to exact computation when `rowid IN` is unavailable |
 | `TestNoSimilarityDedup` | Similar chunks (cos ≥ 0.95) are all saved; exact matches within the same `turn_id` are skipped; exact matches in a different `turn_id` are saved; without `turn_id`, exact matches are skipped globally |
 | `TestSearchShaping` | Candidates below `vector_min_cos` are discarded; relative cutoff; `_version_group` rows survive the cutoff; the newer version comes first; identical content is collapsed; `pair_top_n`, `pair_max_chars`, and `pairs_omitted`; a 30-day-old record from another session with high similarity survives the relative cutoff while a current-session record with lower similarity is present; a keyword-only hit from another session survives `min_score`; the order is still by the final score (current session first); a 400-day-old record with high similarity is returned even when it is the only candidate (`min_score` and the relative cutoff ignore `time_decay`); when a new and a 400-day-old record with the same similarity are both present, both are returned and the new one comes first |
+| `test_short_answer.py` | Answered exchanges of the same question (§5 "Search Result Filtering and Ordering" step 5): reply tiers ("45" → 1; "120名です。ほかに確認しますか？" → 2; "どの件ですか？", "本館ですか？\n別館ですか？", "1.5倍ですか？" and no reply → 3); after "45", a later counter-question to the same question leaves the exchange with "45" as the representative, and the counter-question's exchange is neither a normal row nor a Q-A exchange; a newer answer ("46") wins; a question whose exchanges are all counter-questions or have no reply gives no normal row; a search for the question history still finds the question; identical rows that are not questions still collapse to the newest record; a reply split into chunks is judged by the end of the joined text; the replies are read inside the search's period |
 | `TestRender` | `saved=` is local time; the versions sentence; the omission line contains `--show-turn`; notices appear at the top; weak rows appear under `## Possibly related (weak matches — may be unrelated)` after Top matches and before the Q-A exchanges, numbered on from Top matches; with no top matches, `_No relevant memories found._` is followed by the weak-matches heading (rows from `[1]`); no weak heading when there are no weak rows |
 | `TestNoContextFile` | `--search` does not create `memory_context.md`; `--stop` removes the `@import` of this installation's `CONTEXT_FILE` from CLAUDE.md (with backup, keeping CRLF, paths containing spaces, forward or back slashes); does not touch the file when no line matches; deletes the old file and creates the marker; keeps a relative `@../.memory/memory_context.md`, an `@` line pointing at another folder's `memory_context.md`, and `@docs/notes_about_memory_context.md`; removes an `@import` on the first line of a CLAUDE.md with a BOM and writes it back with the BOM; a cp932 CLAUDE.md stays byte-for-byte unchanged and `--stop` raises no exception |
 | `TestBehaviorMd` | Leaves the file alone when the marker matches; `_KNOWN_BEHAVIOR_MD_HASHES` contains the four hashes `ade0a59b94f59f9a`, `34ed39efe5a3833d`, `5af3c015c06c62c1` and `297e6ef476f90e92` (this specification gives only the hashes, not the old bodies, so the test checks that they are in the constant); backs up and replaces a file whose hash is in that constant (the test uses a stand-in old template and adds its hash to the constant; the new file starts with `<!-- n3mc-behavior v4 -->` and contains the Weak Matches and What Is Not Saved sections, `python3 -m` and "All three invocation forms are auto-allowed", and not `character-for-character` or `skip-pattern`); `PERMISSION_RULES` has the seven `python3 -m` rules right after the seven `python -m` rules; does not replace a hand-edited file and emits a notice; the notice key contains a hash of the path and the message contains the path; two hand-edited files give two notices; the notice is cleared when the file's first line becomes the current marker |
