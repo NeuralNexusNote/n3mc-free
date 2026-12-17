@@ -291,7 +291,7 @@ Let Claude Code generate the code from the specification:
    Implement N3MemoryCore according to the specification `N3MemoryCore_v1.10.3_Free_EN.md`. The installation folder is this folder. Carry out the prerequisite checks, the code generation, the installation from this folder, the autonomous evaluation of §6, the registration and check of the hooks, and the automated tests of §7, without stopping partway and without asking me to confirm. When you ask me to allow an action, continue from where you were after I allow it. When everything is done, show the results in the Evidence Report, and at the very end of your final answer tell me how to restart Claude Code. After I restart it and send "I restarted" in this session, check that memory works, run yourself the checks that can only be done after the restart, and tell me the results and what to do next.
    ```
 
-Claude Code shows the folder and asks you once to confirm it; then it writes the code, configures the hooks, and sets everything up. It stops instead if the folder holds other files, so that a project of yours is not overwritten.
+If Claude Code shows the folder and asks you to confirm it, check that it is the folder from step 1 and answer "yes". Claude Code writes the code, configures the hooks, and sets everything up. It stops instead if the folder holds other files, so that a project of yours is not overwritten.
 Setup takes about 30 minutes to 1 hour (varies by environment and model).
 Memory kicks in from the next session. The generated code stays in that folder: deleting or moving it later stops the memory.
 
