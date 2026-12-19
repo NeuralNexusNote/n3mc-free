@@ -15,15 +15,45 @@ PKG = "n3memorycore"
 class TestBehaviorTemplate:
     def test_v3_text(self):
         t = nm._BEHAVIOR_MD_CONTENT
-        assert t.splitlines()[0] == "<!-- n3mc-behavior v4 -->" == nm._BEHAVIOR_MD_MARK
+        assert t.splitlines()[0] == "<!-- n3mc-behavior v5 -->" == nm._BEHAVIOR_MD_MARK
         assert "## What Is Not Saved" in t and "[code omitted]" in t
-        assert f"python3 -m {PKG}.n3memory" in t and "All three invocation forms are auto-allowed" in t
+        assert "`{cli} --search \"<keywords>\"`" in t and "starts with `python -m`\nor `python3 -m`" in t
+        assert f"{PKG}.n3memory" not in t and "This form is\nauto-allowed" in t
         assert "character-for-character" not in t and "skip-pattern" not in t
 
     def test_known_hashes(self):
         assert "297e6ef476f90e92" in nm._KNOWN_BEHAVIOR_MD_HASHES  # v3
+        assert "d13c0ba4d59d9009" in nm._KNOWN_BEHAVIOR_MD_HASHES  # v4
         import hashlib
         assert hashlib.sha256(nm._BEHAVIOR_MD_CONTENT.encode()).hexdigest()[:16] not in nm._KNOWN_BEHAVIOR_MD_HASHES
+
+    def test_rendered_with_full_path(self, tmp_path, monkeypatch):
+        """Behavior Guidelines File Versioning: {cli} is this Python by its full path."""
+        monkeypatch.setattr(nm.sys, "executable", "C:/Py 3/python.exe")
+        r = nm._render_behavior_md()
+        assert '`"C:/Py 3/python.exe" -m n3memorycore.n3memory --search "<keywords>"`' in r and "{cli}" not in r
+        assert nm._strip_cli_form(r) == nm._BEHAVIOR_MD_CONTENT
+        monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(tmp_path))
+        p = tmp_path / ".claude" / "rules" / "n3mc-behavior.md"
+        assert nm._ensure_behavior_md(str(tmp_path)) == "written" and p.read_text(encoding="utf-8") == r
+        assert nm._ensure_behavior_md(str(tmp_path)) == "current"
+        # Another Python (a moved venv): rewritten with this one, the old file kept as a backup.
+        monkeypatch.setattr(nm.sys, "executable", "/home/u/venv/bin/python3")
+        assert nm._ensure_behavior_md(str(tmp_path)) == "replaced"
+        assert "`/home/u/venv/bin/python3 -m n3memorycore.n3memory --search" in p.read_text(encoding="utf-8")
+        assert [b.read_text(encoding="utf-8") for b in p.parent.glob(p.name + ".bak-n3mc-*")] == [r]
+        # A file that only starts like an earlier template is the user's: not replaced.
+        p.write_text("<!-- n3mc-behavior v4 -->\n# N3MemoryCore Behavioral Guidelines\nrest\n", encoding="utf-8")
+        assert nm._ensure_behavior_md(str(tmp_path)) == "edited"
+        # A user edit at the current version is kept.
+        p.write_text(nm._render_behavior_md() + "my line\n", encoding="utf-8")
+        assert nm._ensure_behavior_md(str(tmp_path)) == "current"
+        assert p.read_text(encoding="utf-8").endswith("my line\n")
+
+    def test_full_path_rules(self):
+        full = [f"Bash({nm.cli_form()} {x})" for x in nm.PERMISSION_SUFFIXES]
+        assert nm.permission_rules() == nm.PERMISSION_RULES + full
+        assert full[0] == f"Bash({nm.shell_path(nm.sys.executable)} -m {PKG}.n3memory --search *)"
 
     def test_python3_rules_follow_python_rules(self):
         r = nm.PERMISSION_RULES

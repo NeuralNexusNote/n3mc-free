@@ -1949,10 +1949,11 @@ def cmd_save_claude_turn():
 
 # ---------------------------------------------------------------- --stop: rules file, memory_context.md clean-up
 
-_BEHAVIOR_MD_MARK = "<!-- n3mc-behavior v4 -->"
-_KNOWN_BEHAVIOR_MD_HASHES = {"ade0a59b94f59f9a", "34ed39efe5a3833d", "5af3c015c06c62c1", "297e6ef476f90e92"}
+_BEHAVIOR_MD_MARK = "<!-- n3mc-behavior v5 -->"
+_KNOWN_BEHAVIOR_MD_HASHES = {"ade0a59b94f59f9a", "34ed39efe5a3833d", "5af3c015c06c62c1", "297e6ef476f90e92",
+                             "d13c0ba4d59d9009"}  # ..., v3, v4
 
-_BEHAVIOR_MD_CONTENT = """<!-- n3mc-behavior v4 -->
+_BEHAVIOR_MD_CONTENT = """<!-- n3mc-behavior v5 -->
 # N3MemoryCore Behavioral Guidelines
 
 These guidelines apply to every Claude Code session in this project. They are
@@ -1988,22 +1989,20 @@ it.
 
 ## Active RAG
 When prior context would help, run a search proactively. **Always invoke via
-`python -m n3memorycore.n3memory --search "<keywords>"`**, NOT the bare `n3mc`
-console script. Claude Code spawns a bash subprocess whose `PATH` does not
-reliably include the Python `Scripts/` directory where the `n3mc` entry-point
-lives, so `n3mc --search ...` works in interactive shells but fails in
-production with `command not found`. `python -m` resolves through the Python
-interpreter (which is on `PATH`) and is portable across venvs and platforms.
-Where `python` is not a command (common on Linux and macOS), run the same
-command as `python3 -m n3memorycore.n3memory ...`, also when a line shown to
-you says `python -m`. All three invocation forms are auto-allowed via
-`permissions.allow`.
+`{cli} --search "<keywords>"`**: the Python that has N3MC, by its full path.
+Do NOT use the bare `n3mc` console script, `python` or `python3`: in the
+bash subprocess Claude Code spawns, the Python `Scripts/` directory may be
+missing from `PATH`, and `python` may be missing or another Python (only a
+Microsoft Store shortcut on Windows, no `python` command on Linux, another
+venv). When a line shown to you gives a command that starts with `python -m`
+or `python3 -m`, run it with the full-path form above instead. This form is
+auto-allowed via `permissions.allow`.
 
 ## Cut Exchanges
 A Q-A exchange may end with a line like
 `_(N more chunk(s) of this exchange omitted. Full text: ...)_`. If the omitted
 part is needed for your answer, run the command shown there
-(`python -m n3memorycore.n3memory --show-turn <turn_id>`) and read the full
+(`{cli} --show-turn <turn_id>`) and read the full
 text before answering.
 
 ## Recall Acknowledgment
@@ -2038,30 +2037,55 @@ def _stamp():
     return datetime.datetime.now().strftime("%Y%m%d%H%M%S")
 
 
+# The command form written into the rules file (cli_form() of any Python path).
+_CLI_FORM_RE = re.compile(r'(?:"[^"\n]*"|[^\s`"]+) -m n3memorycore\.n3memory')
+
+
+def _render_behavior_md():
+    """The template with {cli} replaced by this installation's command form."""
+    return _BEHAVIOR_MD_CONTENT.replace("{cli}", cli_form())
+
+
+def _strip_cli_form(text):
+    """The text with every command form taken out (put back as {cli})."""
+    return _CLI_FORM_RE.sub("{cli}", text.replace("\r\n", "\n"))
+
+
+def _write_behavior_md(path, text):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
 def _ensure_behavior_md(project):
     path = claude_paths(project)["behavior_md"]
     key = "behavior_md_edited:" + hashlib.sha256(os.path.abspath(path).encode("utf-8")).hexdigest()[:12]
     _clear_notice("behavior_md_edited")
+    rendered = _render_behavior_md()
     if not os.path.exists(path):
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8", newline="\n") as f:
-            f.write(_BEHAVIOR_MD_CONTENT)
-        return
+        _write_behavior_md(path, rendered)
+        return "written"
     with open(path, "rb") as f:
         text = f.read().decode("utf-8", "replace")
     lf = text.replace("\r\n", "\n")
+    if lf == rendered:
+        _clear_notice(key)
+        return "current"
+    stripped = _strip_cli_form(lf)
+    digests = {hashlib.sha256(t.encode("utf-8")).hexdigest()[:16] for t in (lf, stripped)}
+    if stripped == _BEHAVIOR_MD_CONTENT or digests & _KNOWN_BEHAVIOR_MD_HASHES:
+        shutil.copy2(path, f"{path}.bak-n3mc-{_stamp()}")
+        _write_behavior_md(path, rendered)
+        _clear_notice(key)
+        return "replaced"
     if lf.split("\n", 1)[0].strip() == _BEHAVIOR_MD_MARK:
         _clear_notice(key)
-        return
-    digest = hashlib.sha256(lf.encode("utf-8")).hexdigest()[:16]
-    if digest in _KNOWN_BEHAVIOR_MD_HASHES:
-        shutil.copy2(path, f"{path}.bak-n3mc-{_stamp()}")
-        with open(path, "w", encoding="utf-8", newline="\n") as f:
-            f.write(_BEHAVIOR_MD_CONTENT)
-        _clear_notice(key)
-        return
+        return "current"
     _notify(key, f"The rules file {os.path.abspath(path)} has been edited by hand, so it was not updated. "
                  f"Merge the new template manually if needed.")
+    return "edited"
 
 
 _IMPORT_LINE_RE = re.compile(r"^[ \t]*@[^\n]*memory_context\.md[ \t\r]*$")
@@ -2161,29 +2185,12 @@ def cmd_stop():
 
 # ---------------------------------------------------------------- --init: hooks and permission rules in ~/.claude/settings.json
 
-PERMISSION_RULES = [
-    "Bash(python -m n3memorycore.n3memory --search *)",
-    "Bash(python -m n3memorycore.n3memory --buffer *)",
-    "Bash(python -m n3memorycore.n3memory --list*)",
-    "Bash(python -m n3memorycore.n3memory --repair*)",
-    "Bash(python -m n3memorycore.n3memory --stop*)",
-    "Bash(python -m n3memorycore.n3memory --show-turn *)",
-    "Bash(python -m n3memorycore.n3memory --recall-thread *)",
-    "Bash(python3 -m n3memorycore.n3memory --search *)",
-    "Bash(python3 -m n3memorycore.n3memory --buffer *)",
-    "Bash(python3 -m n3memorycore.n3memory --list*)",
-    "Bash(python3 -m n3memorycore.n3memory --repair*)",
-    "Bash(python3 -m n3memorycore.n3memory --stop*)",
-    "Bash(python3 -m n3memorycore.n3memory --show-turn *)",
-    "Bash(python3 -m n3memorycore.n3memory --recall-thread *)",
-    "Bash(n3mc --search *)",
-    "Bash(n3mc --buffer *)",
-    "Bash(n3mc --list*)",
-    "Bash(n3mc --repair*)",
-    "Bash(n3mc --stop*)",
-    "Bash(n3mc --show-turn *)",
-    "Bash(n3mc --recall-thread *)",
-]
+PERMISSION_SUFFIXES = ("--search *", "--buffer *", "--list*", "--repair*", "--stop*", "--show-turn *",
+                       "--recall-thread *")
+CLI_MODULE = "n3memorycore.n3memory"
+PERMISSION_RULES = ([f"Bash(python -m {CLI_MODULE} {x})" for x in PERMISSION_SUFFIXES]
+                    + [f"Bash(python3 -m {CLI_MODULE} {x})" for x in PERMISSION_SUFFIXES]
+                    + [f"Bash(n3mc {x})" for x in PERMISSION_SUFFIXES])
 
 _HOOK_OURS = {  # event -> (entry point name, module name)
     "UserPromptSubmit": ("n3mc-hook", "n3memorycore.n3mc_hook"),
@@ -2236,6 +2243,16 @@ def shell_path(p):
     for ch in ("\\", '"', "$", "`"):
         s = s.replace(ch, "\\" + ch)
     return f'"{s}"'
+
+
+def cli_form():
+    """The command form the rules file gives Claude: this Python, by its full path."""
+    return f"{shell_path(sys.executable)} -m {CLI_MODULE}"
+
+
+def permission_rules():
+    """PERMISSION_RULES, then the same rules in the full-path form of cli_form()."""
+    return PERMISSION_RULES + [f"Bash({cli_form()} {x})" for x in PERMISSION_SUFFIXES]
 
 
 def resolve_cmd(script_name):
@@ -2301,7 +2318,7 @@ def _register_hooks():
         hooks[event] = kept
 
     allow = settings.setdefault("permissions", {}).setdefault("allow", [])
-    for rule in PERMISSION_RULES:
+    for rule in permission_rules():
         if rule not in allow:
             allow.append(rule)
 
