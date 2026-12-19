@@ -123,6 +123,8 @@ Claude Codeに「一生モノの資産」となる長期記憶を実装せよ。
 > 3. **再起動が必要です。** Claude Code は起動したときの `PATH` を使い続けるので、あとから入れた Python が見えない。開いている Claude Code をすべて閉じる(デスクトップアプリ、ターミナル、VS Code などのエディタの中の Claude Code)。
 > 4. ウィンドウを閉じるだけでは足りない(アプリがバックグラウンドで動き続けることがある)。タスクバーの右端(時計の近く)の「^」を開き、Claude のアイコンがあれば右クリックして終了する。
 > 5. Windows から一度サインアウトして、サインインし直す。スタートメニュー → 左下の自分のアカウントのアイコン → **サインアウト**。PC の再起動でもよい。
+>
+> **入れたあとは `python` コマンドが要らない**: パッケージを入れたあと、N3MC 自身は `python` コマンドに頼らない。フック、rules ファイル、パーミッションのルールは、パッケージの入った Python の絶対パスを使う（§4 ①、§4 ②、「AI 行動指針ファイルの版」）。そのため、`py -3` しか動かない PC（Linux では `python3` しかない PC）でも、rules ファイルが示すコマンドはすべて動く。セットアップを確かめるときは、素の `python` ではなく、rules ファイルが示す形でコマンドを実行する。
 > 6. サインインし直したら、新しいターミナルを開き、`python --version` が 3.10 以上を表示することを確かめる。
 > 7. Claude Code を起動し、同じフォルダを開いて、このセットアップをもう一度依頼する。
 >
@@ -1253,6 +1255,10 @@ def resolve_cmd(script_name: str) -> str:
               "n3mc-stop-hook": "n3memorycore.n3mc_stop_hook"}[script_name]
     return f'{shell_path(sys.executable)} -m {module}'
 
+def cli_form():
+    """The command form the rules file and the full-path permission rules give Claude."""
+    return f'{shell_path(sys.executable)} -m n3memorycore.n3memory'
+
 # 1. 読む。読めないファイルには触れない（書き直しも「修復」もしない）。
 if SETTINGS.exists():
     try:
@@ -1292,7 +1298,7 @@ for event, (exe_name, _module) in OURS.items():
 
 # 3. §4 ② のパーミッションのルールで足りないものを足す（何も取り除かない）。
 allow = settings.setdefault("permissions", {}).setdefault("allow", [])
-for rule in PERMISSION_RULES:            # §4 ② の一覧
+for rule in permission_rules():          # §4 ②: PERMISSION_RULES のあとに絶対パスのルール
     if rule not in allow:
         allow.append(rule)
 
@@ -1323,9 +1329,9 @@ if settings != before:
 
 ### ② パーミッションのルール（`PERMISSION_RULES`、`n3mc --init` が書く）
 
-`n3mc --init` は、下のルールをユーザーグローバルの `~/.claude/settings.json` の `permissions.allow` に足す（足りないものだけ。何も取り除かない）。これにより、rules ファイルに書かれているとおり、Claude はどのプロジェクトでも確認なしで記憶のコマンドを実行できる。フックだけを登録するのでは足りない。このリポジトリ（自分の `.claude/settings.json` に一覧がある）の外ではコマンドが許可されず、rules ファイルの「All three invocation forms are auto-allowed」という記述が正しくなくなる。
+`n3mc --init` は、下のルールをユーザーグローバルの `~/.claude/settings.json` の `permissions.allow` に足す（足りないものだけ。何も取り除かない）。これにより、rules ファイルに書かれているとおり、Claude はどのプロジェクトでも確認なしで記憶のコマンドを実行できる。フックだけを登録するのでは足りない。このリポジトリ（自分の `.claude/settings.json` に一覧がある）の外ではコマンドが許可されず、rules ファイルの「This form is auto-allowed」という記述が正しくなくなる。
 
-Claude が直接呼び出すエントリポイントは 2 系統ある。**Claude AI 側からの呼び出しは原則 `python -m n3memorycore.n3memory ...` 形式を一級市民とする** — Claude Code が起動する bash サブシェルの `PATH` には Python の `Scripts/` ディレクトリが含まれるとは限らず、`n3mc` バイナリが「対話シェルでは通るのに本番フックでは command not found になる」差異が報告されている。`python` 自体はインストール済み環境ならほぼ確実に `PATH` に乗っているため、`python -m` で起動すれば PATH 解決問題を完全に回避できる。`python` というコマンドがない PC（Linux や macOS に多い。`python3` だけがある）のために、同じ 7 つのコマンドを `python3 -m` の形でも許可する。n3mc が出す案内（「続きは `--show-turn` で」など）は `python -m` と書いたままにする。読み替えは、ひな形の「Active RAG」が Claude に指示する。フックスクリプト（`n3mc-hook` / `n3mc-stop-hook`）は Claude Code 自身が絶対パスで起動するので `Bash(...)` パーミッションは不要。
+Claude が直接呼び出すエントリポイントは 3 つの形がある。**Claude は絶対パスの形 `<python> -m n3memorycore.n3memory ...` を使う**。`<python>` は、パッケージの入った Python の `shell_path(sys.executable)`（`cli_form()`、§4 ①）で、rules ファイルが示す形である（「AI 行動指針ファイルの版」）。Claude Code が起動する bash サブシェルの `PATH` には Python の `Scripts/` ディレクトリが含まれるとは限らず、`n3mc` バイナリが「対話シェルでは通るのに本番フックでは command not found になる」差異が報告されている。素の `python` も確かではない。Windows では Microsoft Store のショートカットしかないことがあり（`py -3` しか動かない PC）、Linux では `python3` しかないことがあり、venv では別の Python になる。そこで `--init` は、下の一覧のあとに、同じ 7 つのコマンドを絶対パスの形でも足す（`permission_rules()`: `Bash(<python> -m n3memorycore.n3memory --search *)` など。`<python>` は `cli_form()` のもの）。一覧の `python -m` と `python3 -m` のルールは、手で打つコマンドと、前の版が書いた rules ファイルのために残す。n3mc が出す案内（「続きは `--show-turn` で」など）は `python -m` と書いたままにする。絶対パスの形での実行は、ひな形の「Active RAG」が Claude に指示する。フックスクリプト（`n3mc-hook` / `n3mc-stop-hook`）は Claude Code 自身が絶対パスで起動するので `Bash(...)` パーミッションは不要。
 
 ```json
 {
@@ -1357,9 +1363,9 @@ Claude が直接呼び出すエントリポイントは 2 系統ある。**Claud
 }
 ```
 
-> **🛑 推奨呼び出し形式（重要）**: `.claude/rules/n3mc-behavior.md` の Active RAG ルールでは、Claude に `python -m n3memorycore.n3memory --search "<keywords>"` を呼ばせる。`n3mc --search ...` は対話シェル経由のスモークテストでは通るが、Claude Code が UserPromptSubmit やツール呼び出しで起動する bash サブシェルでは PATH に `n3mc` が乗っていないケースが多く、サイレントに「検索が走らないだけ」の状態になる。`python -m` 形式なら起動経路を問わず安定する。
+> **🛑 推奨呼び出し形式（重要）**: `.claude/rules/n3mc-behavior.md` の Active RAG ルールでは、Claude に、パッケージの入った Python の絶対パスで `<python> -m n3memorycore.n3memory --search "<keywords>"` を呼ばせる。`n3mc --search ...` は対話シェル経由のスモークテストでは通るが、Claude Code が UserPromptSubmit やツール呼び出しで起動する bash サブシェルでは PATH に `n3mc` が乗っていないケースが多く、サイレントに「検索が走らないだけ」の状態になる。素の `python` も、ない PC や Microsoft Store のショートカットしかない PC では同じように失敗する。絶対パスの形なら起動経路を問わず安定する。
 >
-> **⚠️ パスの引用符**: `n3mc` コンソールスクリプト形式は対話シェル用途では便利だが、PATH 依存。venv 内などで `python` インタプリタの位置に依存する場合は、ユーザーが `Bash(python *n3memorycore.n3memory* --search *)` のようなワイルドカードを足して、インタプリタパスのバリエーションを吸収させてもよい（`--init` はこれを足さない）。
+> **⚠️ パスの引用符**: `n3mc` コンソールスクリプト形式は対話シェル用途では便利だが、PATH 依存。絶対パスのルールは `--init` を実行した Python に合う。あとで別の Python（新しい venv など）でパッケージを動かすときは、その Python で `n3mc --init` をもう一度実行する。空白など bash が特別に扱う文字を含むパスは、rules ファイルでもパーミッションのルールでも、二重引用符で囲んで書く（`shell_path`）。
 >
 > **生成したフォルダの `.claude/settings.json` は作らない。** 方法 A では必ず `--init` が、同じ一覧を `~/.claude/settings.json` に入れる。また、Claude Code は自分の設定ファイルを、ファイルを書く道具では確認なしに書かない（自動で進める設定では拒否される）。
 
@@ -1406,14 +1412,14 @@ v1.3.x までは、`--search` の結果を `~/.n3mc/.memory/memory_context.md` �
 
 ### AI 行動指針ファイルの版（`_ensure_behavior_md`）
 
-`.claude/rules/n3mc-behavior.md` は Claude Code がセッション開始時に自動で読み込む。ひな形（`_BEHAVIOR_MD_CONTENT`）の 1 行目は版の目印 `<!-- n3mc-behavior v4 -->`（v1.4.0〜v1.5.0 は `v2`、v1.6.0〜v1.9.5 は `v3`）とし、次の節を含める:
+`.claude/rules/n3mc-behavior.md` は Claude Code がセッション開始時に自動で読み込む。ひな形（`_BEHAVIOR_MD_CONTENT`）の 1 行目は版の目印 `<!-- n3mc-behavior v5 -->`（v1.4.0〜v1.5.0 は `v2`、v1.6.0〜v1.9.5 は `v3`、公開した v1.10.0〜v1.10.3 のパッケージは `v4`）とする。ひな形は、コマンドを示す所に `{cli}` を持つ。ファイルは、`--stop` を実行するプロセスの `cli_form()`（パッケージの入った Python の絶対パス）で `{cli}` を置き換えて書く（`_render_behavior_md()`）。そのため、Claude はちょうどその Python を実行する。次の節を含める:
 
 - **Fully Automatic Saving** — 全会話はフックが保存する。保存するのは、空でないユーザー発言と、Claude の返答のうちそのターンの最後のメッセージである。`--buffer` を手で呼ばない。保存成功時は沈黙。
 - **What Is Not Saved** — 記録はセッションの全文の写しではない。コードブロックは `[code omitted]` になる。Claude のターンは最後のメッセージだけで、それより前のメッセージ、ツールの呼び出しとその出力（コマンドの出力、ファイルの中身）は保存しない。ユーザーが保存しないよう頼んだターンと、認証情報を含むメッセージも保存しない（§4.5「保存拒否と資格情報」）。記録に出てくるコードや出力が要るときは、ファイルを読むかコマンドを実行し直す。Claude が、記憶にコードやコマンドの出力が残っていると読み違えないためである。
 - **Recalled Memory Context** — 毎ターン、UserPromptSubmit フックの出力として `# Recalled Memory Context` が入る。`## Top matches` を先に読み、`## Previous matching Q-A exchanges` は補助として使う。同じ内容の版が複数あれば `saved` が新しいほうが今の版。`> ⚠️ N3MC notice:` の行があれば、その内容をユーザーに伝える。
 - **Weak Matches** — `## Possibly related (weak matches — may be unrelated)` の下の記録は関連度の下限を通っておらず、関係がないことが多い。質問に実際に関係があるときだけ使う。関係がなければ無視し、触れない。
-- **Active RAG** — 足りないときは `python -m n3memorycore.n3memory --search "<keywords>"` を自分で実行する（`n3mc` ではなく `python -m` 形式。理由は §4 ②）。`python` がない PC では、示された行が `python -m` でも `python3 -m` で実行する。
-- **Cut Exchanges** — Q-A の往復に `_(… omitted …)_` の行があり、省略された部分が答えに要るときは、そこに書かれた `python -m n3memorycore.n3memory --show-turn <turn_id>` を実行して全文を読む。
+- **Active RAG** — 足りないときは `{cli} --search "<keywords>"` を自分で実行する（`n3mc`、`python`、`python3` ではなく絶対パスの形。理由は §4 ②）。`python -m` や `python3 -m` の形で示されたコマンドも、絶対パスの形で実行する。
+- **Cut Exchanges** — Q-A の往復に `_(… omitted …)_` の行があり、省略された部分が答えに要るときは、そこに書かれた `--show-turn <turn_id>` のコマンドを、絶対パスの形で実行して全文を読む。
 - **Recall Acknowledgment** — 検索結果を実際に使ったときだけ、返答の冒頭でユーザーの言語で一言そえる。
 - **Fatal-Failure Warning** — 物理保存の失敗を強調表示する。
 
@@ -1421,20 +1427,20 @@ v1.3.x までは、`--search` の結果を `~/.n3mc/.memory/memory_context.md` �
 
 | 既存ファイル | 動作 |
 |---|---|
-| ない | ひな形を書く |
-| 1 行目が今の目印と同じ | ファイルには何もしない。このパスの知らせ `behavior_md_edited:<hash>` を消す（ユーザーがひな形を取り込んだ） |
-| 中身が**過去に配布したひな形のどれかと同じ** | 控え（`n3mc-behavior.md.bak-n3mc-<日時>`）を取ってから、今のひな形で置き換える |
+| ない | 置き換えたひな形を書く |
+| 中身が、このインストールで置き換えたひな形と同じ | 何もしない。このパスの知らせ `behavior_md_edited:<hash>` を消す |
+| 中身から**コマンドの形を抜いたもの**（下）が今のひな形と同じ。または、中身のハッシュ（コマンドの形を抜く前でも後でも）が `_KNOWN_BEHAVIOR_MD_HASHES` にある（過去に配布したひな形） | 控え（`n3mc-behavior.md.bak-n3mc-<日時>`）を取ってから、置き換えたひな形を書き、知らせを消す。Python のパスが変わったとき（venv を移したなど）と、前のすべての版がこれに当たる |
+| 1 行目が今の目印と同じ（この版でそれ以外のもの。ユーザーがひな形を取り込んで手を入れた） | ファイルには何もしない。このパスの知らせ `behavior_md_edited:<hash>` を消す |
 | それ以外（ユーザーが手で編集した） | **置き換えない。** 知らせ `behavior_md_edited:<hash>` を出す（"The rules file <absolute path> has been edited by hand, so it was not updated. Merge the new template manually if needed."）。`<hash>` はファイルの絶対パスの SHA-256 の先頭 12 桁（16 進） |
-
-- 「過去のひな形と同じ」の判定は、改行を LF にそろえた中身の SHA-256 の先頭 16 桁を `_KNOWN_BEHAVIOR_MD_HASHES` と比べる。v1.3.x までのひな形は `ade0a59b94f59f9a` と `34ed39efe5a3833d`。v1.4.0〜v1.5.0 の `v2` のひな形は `5af3c015c06c62c1`。v1.6.0〜v1.9.5 の `v3` のひな形は `297e6ef476f90e92`。
-- **ひな形を変えたら、目印の版を上げ、変える前のひな形のハッシュを `_KNOWN_BEHAVIOR_MD_HASHES` に足すこと。**
+- 中身は改行を LF にそろえて比べる。「過去のひな形」かどうかは、中身の SHA-256 の先頭 16 桁を、そのままのものとコマンドの形を抜いたものの両方で `_KNOWN_BEHAVIOR_MD_HASHES` と比べて決める。**コマンドの形を抜く**（`_strip_cli_form`）とは、``(?:"[^"\n]*"|[^\s`"]+) -m n3memorycore\\.n3memory`` に合う所をすべて `{cli}` に置き換えることである。ひな形自体にはこの形のコマンドがほかにないので、置き換えたひな形から抜くと、ひな形に戻る。ファイルは同じフォルダの一時ファイルに書いてから `os.replace` で置き換える。v1.3.x までのひな形は `ade0a59b94f59f9a` と `34ed39efe5a3833d`。v1.4.0〜v1.5.0 の `v2` のひな形は `5af3c015c06c62c1`。v1.6.0〜v1.9.5 の `v3` のひな形は `297e6ef476f90e92`。公開した v1.10.0〜v1.10.3 のパッケージの `v4` のひな形は `d13c0ba4d59d9009`。
+- **ひな形を変えたら、目印の版を上げ、変える前のひな形（置き換える前の、`{cli}` を持つもの）のハッシュを `_KNOWN_BEHAVIOR_MD_HASHES` に足すこと。**
 - **古い知らせのキー**: v1.4.0 のキー `behavior_md_edited`（パスのハッシュなし）は上の決まりでは消えないので、`_ensure_behavior_md` が動くたびに消す。
 - **ファイルごとに 1 つの知らせ**: 知らせは PC に 1 つの `notices.json` に入るが、rules ファイルはプロジェクトごとにあるので、キーにパスのハッシュを含め、メッセージにファイル名を出す。パスを含まない 1 つのキーだと、メッセージはどのプロジェクトのファイルのことかを示さず、ユーザーがひな形を取り込んだあとも、消すものがないので 1 日 1 回出続ける。
 - **`notices.json` の形**: 1 つの JSON オブジェクト `{<key>: {"message": <文>, "last_shown": <エポック秒 か null>}}`。`_notify` は、同じキーに同じ文がすでに入っていなければ、`last_shown: null` で文を入れる（同じ文なら何も変えず、`audit.log` にも書き足さない）。知らせは、`last_shown` が null か、86,400 秒以上前のときに出す。出したら `last_shown` を今の時刻にする。この間隔はキーごとに数える。`last_shown` が数として読めない（文字列、壊れた値）ときは、まだ出していないもの（null）として扱い、出したあと今の時刻を書く。例外にすると、検索とその発言の保存が止まる。
 - **ひな形の本文**: `_BEHAVIOR_MD_CONTENT` は、下の文そのままで、最後の行のあとに改行を 1 つ付けたものである。そのまま書くこと。言い換えない（ひな形は英語のまま配る）。上の節の一覧は、この本文の要約である。本文を変えるときは、目印の版を上げ、この本文のハッシュを `_KNOWN_BEHAVIOR_MD_HASHES` に足す（上の決まり）ので、本文そのものを再現できる必要がある。
 
 ````markdown
-<!-- n3mc-behavior v4 -->
+<!-- n3mc-behavior v5 -->
 # N3MemoryCore Behavioral Guidelines
 
 These guidelines apply to every Claude Code session in this project. They are
@@ -1470,22 +1476,20 @@ it.
 
 ## Active RAG
 When prior context would help, run a search proactively. **Always invoke via
-`python -m n3memorycore.n3memory --search "<keywords>"`**, NOT the bare `n3mc`
-console script. Claude Code spawns a bash subprocess whose `PATH` does not
-reliably include the Python `Scripts/` directory where the `n3mc` entry-point
-lives, so `n3mc --search ...` works in interactive shells but fails in
-production with `command not found`. `python -m` resolves through the Python
-interpreter (which is on `PATH`) and is portable across venvs and platforms.
-Where `python` is not a command (common on Linux and macOS), run the same
-command as `python3 -m n3memorycore.n3memory ...`, also when a line shown to
-you says `python -m`. All three invocation forms are auto-allowed via
-`permissions.allow`.
+`{cli} --search "<keywords>"`**: the Python that has N3MC, by its full path.
+Do NOT use the bare `n3mc` console script, `python` or `python3`: in the
+bash subprocess Claude Code spawns, the Python `Scripts/` directory may be
+missing from `PATH`, and `python` may be missing or another Python (only a
+Microsoft Store shortcut on Windows, no `python` command on Linux, another
+venv). When a line shown to you gives a command that starts with `python -m`
+or `python3 -m`, run it with the full-path form above instead. This form is
+auto-allowed via `permissions.allow`.
 
 ## Cut Exchanges
 A Q-A exchange may end with a line like
 `_(N more chunk(s) of this exchange omitted. Full text: ...)_`. If the omitted
 part is needed for your answer, run the command shown there
-(`python -m n3memorycore.n3memory --show-turn <turn_id>`) and read the full
+(`{cli} --show-turn <turn_id>`) and read the full
 text before answering.
 
 ## Recall Acknowledgment
@@ -2026,7 +2030,7 @@ end"` になる（閉じのない長い開きのあとの、短い開きは閉�
 | `test_short_answer.py` | 同じ質問の答えのある往復（§5「検索結果の絞り込みと並べ替え」の手順 5）: 返答の段（「45」→ 1、「120名です。ほかに確認しますか？」→ 2、「どの件ですか？」「本館ですか？（改行）別館ですか？」「1.5倍ですか？」と返答なし → 3）。「45」のあとに同じ質問への聞き返しが来ても、「45」の往復が代表になり、聞き返しの往復は通常の行にも往復にも出ない。新しい答え（「46」）が代表になる。往復がすべて聞き返しか返答なしの質問は、通常の行にならない。質問の履歴を探す検索は、今までどおり質問を見つける。質問でない同じ文の行は、今までどおりいちばん新しい記録にまとまる。チャンクに分かれた返答は、つないだ文の終わりで段が決まる。返答は検索の期間の中で読む |
 | `TestRender` | `saved=` がローカル時刻、版の一文、省略の行に `--show-turn`、知らせが先頭に出る、弱い候補が Top matches の後、Q-A の往復の前に `## Possibly related (weak matches — may be unrelated)` の下に出て、番号は Top matches から続く、Top matches が 0 件なら `_No relevant memories found._` の後に弱い候補の見出しが出る（行は `[1]` から）、弱い候補がなければその見出しは出ない |
 | `TestNoContextFile` | `--search` が `memory_context.md` を作らない、`--stop` が CLAUDE.md からこのインストールの `CONTEXT_FILE` の `@import` を取り除く（控えあり・CRLF のまま・空白を含むパス・スラッシュでもバックスラッシュでも）、該当行がなければ触れない、旧ファイルを消してマーカーを作る、相対の `@../.memory/memory_context.md`、ほかのフォルダの `memory_context.md` を指す `@` の行、`@docs/notes_about_memory_context.md` は残す、BOM 付きの CLAUDE.md の 1 行目の `@import` を取り除き BOM を付けたまま書き戻す、cp932 の CLAUDE.md はバイト単位で変わらず `--stop` は例外にならない |
-| `TestBehaviorMd` | 目印が同じなら触れない、`_KNOWN_BEHAVIOR_MD_HASHES` に `ade0a59b94f59f9a`・`34ed39efe5a3833d`・`5af3c015c06c62c1`・`297e6ef476f90e92` の 4 つが入っている（この指示書にあるのはハッシュだけで、過去のひな形の本文はないので、定数に入っていることを確かめる）、ハッシュがその定数にあるファイルなら控えを取って置き換える（テストでは、代わりの古いひな形を使い、そのハッシュを定数に足す。新しいファイルの 1 行目は `<!-- n3mc-behavior v4 -->` で、Weak Matches と What Is Not Saved の節、`python3 -m`、「All three invocation forms are auto-allowed」を含み、`character-for-character` と `skip-pattern` を含まない）、`PERMISSION_RULES` は、`python -m` の 7 つの直後に、同じ 7 つの `python3 -m` を持つ、手で編集したものは置き換えず知らせを出す、知らせのキーにパスのハッシュが入り、メッセージにパスが入る、手で編集したファイルが 2 つあれば知らせも 2 つ、ファイルの 1 行目が今の目印になったら知らせが消える |
+| `TestBehaviorMd` | 目印が同じなら触れない、`_KNOWN_BEHAVIOR_MD_HASHES` に `ade0a59b94f59f9a`・`34ed39efe5a3833d`・`5af3c015c06c62c1`・`297e6ef476f90e92`・`d13c0ba4d59d9009` の 5 つが入っている（この指示書にあるのはハッシュだけで、過去のひな形の本文はないので、定数に入っていることを確かめる）、ハッシュがその定数にあるファイルなら控えを取って置き換える（テストでは、代わりの古いひな形を使い、そのハッシュを定数に足す。新しいファイルの 1 行目は `<!-- n3mc-behavior v5 -->` で、Weak Matches と What Is Not Saved の節、ひな形の `{cli}` の所に `cli_form()` のコマンドの形、`python -m` や `python3 -m` で始まるコマンドについての文を含み、`character-for-character` と `skip-pattern` を含まない。ひな形そのものは `` `{cli} --search "<keywords>"` `` を含み、`n3memorycore.n3memory` を含まない）、`sys.executable` を `C:/Py 3/python.exe` にすると、書いたファイルは `` `"C:/Py 3/python.exe" -m n3memorycore.n3memory --search "<keywords>"` `` を含み、コマンドの形を抜くとひな形と同じになる、2 回目の `--stop` ではそのまま、別の `sys.executable` では控えを取って新しいパスで書き直す、前のひな形と書き出しだけが同じファイルは編集されたものとして知らせる、今の目印でユーザーの行を足したファイルは残す、`PERMISSION_RULES` は、`python -m` の 7 つの直後に、同じ 7 つの `python3 -m` を持ち、`permission_rules()` は `PERMISSION_RULES` のあとに絶対パスの 7 つのルールが続く、手で編集したものは置き換えず知らせを出す、知らせのキーにパスのハッシュが入り、メッセージにパスが入る、手で編集したファイルが 2 つあれば知らせも 2 つ、ファイルの 1 行目が今の目印になったら知らせが消える |
 | `TestServerDecision` | 正常／`code_version` 違い／別のフォルダ／`root` なしで確かめられない、`/shutdown` を先に使う、`root` が違えば 403、死んだ PID ファイルは待たない、PID ファイルのサーバーが別のポートで待ち受けていて、その `/health` がこのフォルダを返すときは、そのポートに `/shutdown` を送り、60 秒待たずに新しいサーバーを起動する。別の `root` を返すポートには `/shutdown` を送らない。`Host` の確認は、いまの `config.json` ではなく、サーバーが待ち受けているポートを使う |
 | `TestNotices` | `notices.json` の `last_shown` が文字列や壊れた値でも `_take_notices` は例外にならず、知らせを出して `last_shown` を今の時刻にする |
 | `TestServerStart` | 待っている間に終了した子プロセスでは待つのをすぐやめ、`server.log` を示す `server_start_failed` を出す、失敗から 5 分以内は新たに起動しない、あとで起動に成功したら知らせとマーカーが消える、60 秒たってもまだ起動中の PID ファイルのプロセスは入れ替えも重複起動もしない、`Popen` にプラットフォームに応じた切り離しのフラグが渡り stderr が `server.log` に行く（プロセスの作成は偽物に差し替え）、PID ファイルもサーバーもない状態で同時に始めた 2 つの `ensure_server` は `Popen` を 1 回だけ呼ぶ、予約した側の `Popen` が例外を出すと予約は消え、あとの呼び出しが起動できる、負けた側は PID ファイルを書き換えない、60 秒未満の空の PID ファイルは起動中とみなす、`Popen` に渡る `cwd` がデータフォルダ（`HOME_DIR`）になる（その場で動かすチェックアウトではそのフォルダ）、接続は受け付けるのに `/health` に答えないサーバー（毎回タイムアウトまで待つ）でも、`_wait_for_starting` と `_start_server` はどちらも時計で 60 秒たてば待つのをやめ、`/health` の 1 回の待ちは残りの時間を超えない |
@@ -2038,7 +2042,7 @@ end"` になる（閉じのない長い開きのあとの、短い開きは閉�
 | `TestChunkSentences` | 空行のない日本語の文章が、文の途中ではなく `。` / `！` / `？` のあとで分かれる |
 | `TestTimeBounds` | 日付だけの `--since` はローカルの 0 時を UTC に直したもの（その機械のローカルのタイムゾーンで確かめる。プロセスのタイムゾーンを替えられる環境（`TZ` と `time.tzset`。Windows ではできない）では、さらに UTC 以外の固定のタイムゾーンでも）、オフセット付きの値はそのオフセットを守る、`T` と空白の区切りで同じ境界になる、`yesterday` はエラーの行を出して終了ステータス 2、`since > until` はエラー、`astimezone()` が `OSError` を投げるとき（差し替え）、`--since 1969-01-01` と `--until 9999-12-31` は例外にならず UTC として読まれる |
 | `TestDbCorrupt` | 2 回の破損で 2 つのバックアップ（`n3memory.db.corrupt-<time>.bak`）ができ、`-wal` / `-shm` は削除されずに隣へ移される、知らせ `db_corrupt` が出る、`quick_check` は 1 プロセスに 1 回。中身がごみのファイルと、先頭のページが壊れた DB は、次の直接保存と起動時の確認で退避され、`db_corrupt` の通知が出る。`OperationalError` と sqlite-vec の失敗は破損として扱わない。すでにある `n3memory.db-wal.n3mc-hold` / `-shm.n3mc-hold`（使用中のファイルへのハードリンク）は、DB をもう一度開いても変えず、使用中のサイドカーを書き換えない。ハードリンクを作れないときは、控えを通常の `open()` で(`shutil.copy2` を使わず)同じフォルダの一時の名前に写し、`os.replace` で控えの名前に変える。同じ時に別の処理がリンクを作って `os.link` が `FileExistsError` になったときは、控えは使用中のサイドカーと同じファイルのままで、写しは作らず、サイドカーの中身は変わらない。`-wal` または `-shm` をバックアップの隣へ移すのに失敗したときは、控えを残し、新しい DB のファイルを作らず（直接保存は失敗する）、`db_quarantine_incomplete` にバックアップと移す先のパスが出る。原因がなくなると、次に開くときに同じバックアップの隣へ移し、控えとその知らせを消し、`db_corrupt` を出す |
-| `TestInit`（一時的な `settings.json` だけ） | このパッケージの外の Pro 形式のフック `python ".../N3MemoryCore/n3mc_hook.py"` は残して知らせる、自分のエントリポイント（`.exe` 付きでもなしでも）と `-m` のエントリは重複せず置き換える、再実行では何も書かない、変える前に控えを取る、不正な `settings.json` は変えずに終了ステータス 1、§4 ② のルールを既存のルールを取り除かずに `permissions.allow` に足す、`PATH` を空にしても、差し替えた scripts フォルダにあるエントリポイントが見つかり、素のパスで書かれる、`-m` の形は Python のパスに空白が無ければ引用符で始まらず、空白があれば引用符で囲まれる、`shell_path` は素のパスをそのままにし、`'` や `&` のあるパスを二重引用符で囲み、`$` と `` ` `` をエスケープする、`--init` が書く 2 つの項目に `"timeout": 120` がある、再実行しても項目が増えない、`timeout` のない自分の項目は `timeout` のある項目に置き換わる、`command` が `null` の項目は残り例外にならない、cp932 の `settings.json` は変えずに終了ステータス 1 |
+| `TestInit`（一時的な `settings.json` だけ） | このパッケージの外の Pro 形式のフック `python ".../N3MemoryCore/n3mc_hook.py"` は残して知らせる、自分のエントリポイント（`.exe` 付きでもなしでも）と `-m` のエントリは重複せず置き換える、再実行では何も書かない、変える前に控えを取る、不正な `settings.json` は変えずに終了ステータス 1、§4 ② のルールと、そのあとに同じ 7 つのルールを `cli_form()` の絶対パスの形で（`permission_rules()`）、既存のルールを取り除かずに `permissions.allow` に足す、`PATH` を空にしても、差し替えた scripts フォルダにあるエントリポイントが見つかり、素のパスで書かれる、`-m` の形は Python のパスに空白が無ければ引用符で始まらず、空白があれば引用符で囲まれる、`shell_path` は素のパスをそのままにし、`'` や `&` のあるパスを二重引用符で囲み、`$` と `` ` `` をエスケープする、`--init` が書く 2 つの項目に `"timeout": 120` がある、再実行しても項目が増えない、`timeout` のない自分の項目は `timeout` のある項目に置き換わる、`command` が `null` の項目は残り例外にならない、cp932 の `settings.json` は変えずに終了ステータス 1 |
 | `TestSaveFailedNotice` | 直接の保存が 1 回失敗したあと（`save_failed` がある）、サーバー経由の保存（`/buffer` を `ok` と答える偽物に差し替え）で知らせが消える。`skipped` と答えたときも消える |
 | `TestAuditLogIsPrivate` | 2 つのフックと `_audit` は `append_audit_line` で書く。（POSIX）umask `002` でも、新しい `audit.log` は `0600`、`~/.n3mc` と `~/.n3mc/.memory` は `0700`。以前の版が作った `0775` のフォルダと `0664` の `audit.log`・`audit.log.1` は、書き込みのあと `0600` / `0700` になる。`chmod` の失敗では書き込みは失敗しない |
 | `TestHousekeeping` | `--stop` が 30 日より古い `turn_id_*.txt` を消し、新しいものは残す、50 MB を超えた `audit.log` を `audit.log.1` にローテーションする（テストではサイズのしきい値を差し替える） |

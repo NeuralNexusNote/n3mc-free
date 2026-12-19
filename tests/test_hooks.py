@@ -149,7 +149,7 @@ class TestStopIdempotency:
         monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(proj))
         n3memory.cmd_stop()
         text = (proj / ".claude" / "rules" / "n3mc-behavior.md").read_text(encoding="utf-8")
-        assert text.startswith("<!-- n3mc-behavior v4 -->\n") and "## Weak Matches" in text
+        assert text.startswith("<!-- n3mc-behavior v5 -->\n") and "## Weak Matches" in text
         assert not (proj / ".claude" / "CLAUDE.md").exists()
 
     def test_home_folder_untouched(self, isolated_home, monkeypatch):
